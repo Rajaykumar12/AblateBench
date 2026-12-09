@@ -114,3 +114,37 @@ def test_edits_that_are_not_low_rank_are_refused_unless_accepted(edit):
     assert all(torch.equal(before[k], after[k]) for k in before)  # restored even on failure
     approx = compute_lora_export(model, apply, rank=1, max_rel_error=1.0)
     assert approx.max_rel_error > 1e-2
+
+
+def test_bfloat16_moe_export_tolerates_dtype_rounding_but_still_rejects_damping(tmp_path):
+    from peft import PeftModel
+
+    model = _moe().to(torch.bfloat16)
+    fresh_base = copy.deepcopy(model)
+    directions, _ = _directions(model)
+    cfg = AblationConfig(
+        direction_index=1.6, embed_weight=0.33,
+        attn=Kernel(1.1, 2.0, 0.5, 3.0), mlp=Kernel(1.3, 1.0, 0.29, 3.0),
+    )
+
+    export = compute_lora_export(
+        model, lambda: apply_config(model, cfg, directions, None, reversible=False),
+        rank=1, max_rel_error=0.01,
+    )
+    assert export.max_excess_rel_error <= 0.01
+
+    damped = AblationConfig(
+        direction_index=1.6, embed_weight=0.0, damp_experts=2, damp_alpha=0.35, **KERNELS,
+    )
+    with pytest.raises(NotLowRankError):
+        compute_lora_export(
+            model, lambda: apply_config(model, damped, directions, None, [(1, 3), (2, 5)], reversible=False),
+            rank=1, max_rel_error=0.01,
+        )
+
+    peft_model = build_peft_adapter(model, export)
+    peft_model.save_pretrained(tmp_path)
+    reloaded = PeftModel.from_pretrained(fresh_base, tmp_path)
+    ids = torch.randint(0, model.config.vocab_size, (2, 7))
+    with torch.no_grad():
+        assert torch.allclose(peft_model(ids).logits, reloaded(ids).logits, atol=1e-3)

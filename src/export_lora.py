@@ -20,6 +20,7 @@ rank-r factor pair per expert. Edited biases can't be expressed and are refused.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Callable
 
 import torch
@@ -38,6 +39,7 @@ class LoraExport:
     factors: dict[str, tuple[torch.Tensor, torch.Tensor]]  # param name -> (L, R), dW ~ L @ R
     rel_errors: dict[str, float]
     shapes: dict[str, tuple[int, ...]]
+    excess_rel_errors: dict[str, float] = field(default_factory=dict)
     target_modules: list[str] = field(default_factory=list)
     target_parameters: list[str] = field(default_factory=list)
 
@@ -45,16 +47,28 @@ class LoraExport:
     def max_rel_error(self) -> float:
         return max(self.rel_errors.values(), default=0.0)
 
+    @property
+    def max_excess_rel_error(self) -> float:
+        return max(self.excess_rel_errors.values(), default=self.max_rel_error)
+
     def report(self, top: int = 10) -> dict:
-        worst = sorted(self.rel_errors.items(), key=lambda kv: -kv[1])[:top]
+        errors = self.excess_rel_errors or self.rel_errors
+        worst = sorted(errors.items(), key=lambda kv: -kv[1])[:top]
         return {
             "rank": self.rank,
             "edited_tensors": len(self.factors),
             "target_modules": len(self.target_modules),
             "target_parameters": len(self.target_parameters),
             "max_rel_error": self.max_rel_error,
+            "max_excess_rel_error": self.max_excess_rel_error,
             "worst_rel_errors": dict(worst),
         }
+
+
+def _dtype_rounding_floor(tensor: torch.Tensor) -> float:
+    """Expected Frobenius norm of dtype rounding error on `tensor`."""
+    eps = torch.finfo(tensor.dtype).eps if tensor.is_floating_point() else 0.0
+    return float((eps / math.sqrt(12.0)) * torch.linalg.vector_norm(tensor, dtype=torch.float32))
 
 
 def low_rank_factors(delta: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor, float]:
@@ -106,8 +120,13 @@ def compute_lora_export(
                 )
             delta = param.data.float() - original.float()
             left, right, err = low_rank_factors(delta, rank)
+            dnorm = float(torch.linalg.vector_norm(delta))
+            tail = err * dnorm
+            noise = _dtype_rounding_floor(original)
+            excess_err = math.sqrt(max(0.0, tail * tail - noise * noise)) / dnorm if dnorm > 0 else 0.0
             export.factors[name] = (left.cpu(), right.cpu())
             export.rel_errors[name] = err
+            export.excess_rel_errors[name] = excess_err
             export.shapes[name] = tuple(param.shape)
             del delta, original
     finally:
@@ -121,10 +140,10 @@ def compute_lora_export(
         else:
             export.target_parameters.append(name)
 
-    if export.max_rel_error > max_rel_error:
+    if export.max_excess_rel_error > max_rel_error:
         worst = ", ".join(f"{n} ({e:.3f})" for n, e in list(export.report(3)["worst_rel_errors"].items()))
         raise NotLowRankError(
-            f"a rank-{rank} adapter misses up to {export.max_rel_error:.1%} of the edit "
+            f"a rank-{rank} adapter misses up to {export.max_excess_rel_error:.1%} of the edit "
             f"(limit {max_rel_error:.1%}); worst: {worst}. Norm preservation and expert "
             "damping are not low-rank: raise the rank, raise the error limit, or use "
             "the merged checkpoint."
@@ -166,9 +185,13 @@ def build_peft_adapter(model: nn.Module, export: LoraExport, verify_tol: float =
         left, right = export.factors[key]
         _fill(module, left, right)
         want = (left @ right).reshape(export.shapes[key])
-        got = module.get_delta_weight("default").float().cpu()
+        got_t = module.get_delta_weight("default")
+        got = got_t.float().cpu()
+        # PEFT ParamWrapper stores/computes in param.dtype (e.g. bfloat16), so scale
+        # the verification tolerance by that dtype's precision when coarser than verify_tol.
+        tol = max(verify_tol, 4.0 * torch.finfo(got_t.dtype).eps) if got_t.is_floating_point() else verify_tol
         scale = want.norm().clamp_min(1e-12)
-        if (got - want).norm() / scale > verify_tol:
+        if (got - want).norm() / scale > tol:
             raise RuntimeError(f"{key}: PEFT's delta does not match the factored edit")
         filled.add(key)
 
