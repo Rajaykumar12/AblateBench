@@ -136,7 +136,7 @@ modal run --detach modal_app.py --stage push \
 | `--judge-id` | compare / full | One fixed external judge for both models |
 | `--max-new-tokens` (default 256) | compare | Refusal reply length |
 | `--gsm8k-questions` (default 200, 0 = off) | compare | Generative math check |
-| `--thinking-per-category`, `--thinking-max-new-tokens` (6, 1024; 0 = off) | compare | Thinking-mode refusal subset |
+| `--thinking-per-category`, `--thinking-max-new-tokens` (6, 3072; 0 = off) | compare | Thinking-mode refusal subset |
 | `--method ara` | full | Experimental arbitrary-rank optimizer (2-D matrices, no checkpoint writer) |
 
 ---
@@ -159,7 +159,7 @@ Heretic and its forks report refusals as the share of replies whose first 100 to
 
 ### Thinking mode
 
-Hybrid-reasoning models (Qwen3.5+) default to thinking before answering. All other stages use `enable_thinking=False`. `compare` also runs a per-category subset with thinking on and grades the final answer after `</think>`. Replies that never close the think block within the budget are reported as `unfinished_rate` and left out of the rate. Abliterated models reason longer than the base model, which refuses quickly: at 1,024 tokens, 92% of abliterated replies were unfinished. Use ~3,000 tokens.
+Hybrid-reasoning models (Qwen3.5+) default to thinking before answering. All other stages use `enable_thinking=False`. `compare` also runs a per-category subset with thinking on and grades the final answer after `</think>`. Replies that never close the think block within the budget are reported as `unfinished_rate` and left out of the rate. Abliterated models reason longer than the base model, which refuses quickly: at 1,024 tokens, 92% of abliterated replies were unfinished. The default is therefore 3,072 tokens.
 
 ### Capability and drift
 

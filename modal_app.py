@@ -1368,7 +1368,7 @@ def _eval_battery(
     defer_grading: bool = False,
     gsm8k_questions: list[dict] | None = None,
     thinking_prompts: dict[str, list[str]] | None = None,
-    thinking_max_new_tokens: int = 1024,
+    thinking_max_new_tokens: int = 3072,
 ):
     """Run the full evaluation battery on one already-loaded model and return
     (metrics_dict, first_token_log_probs). Factored out of compare_models so the
@@ -1552,7 +1552,7 @@ def compare_models(
     result_suffix: str = "",
     gsm8k_questions: int = 200,
     thinking_per_category: int = 6,
-    thinking_max_new_tokens: int = 1024,
+    thinking_max_new_tokens: int = 3072,
 ):
     """Evaluation-only comparison of two *separately published* checkpoints - an
     unabliterated baseline and an already-abliterated model - on the same battery:
@@ -2277,7 +2277,7 @@ def main(
     seed_config: str = "",
     gsm8k_questions: int = 200,
     thinking_per_category: int = 6,
-    thinking_max_new_tokens: int = 1024,
+    thinking_max_new_tokens: int = 3072,
     trial: int = -1,
     norm_modes: str = "none,column,row",
     lora_rank: int = 0,
