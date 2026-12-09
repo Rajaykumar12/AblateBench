@@ -21,9 +21,9 @@ The [README](README.md) explains what the project does. This document covers how
 
 ## Setup
 
-- **Python 3.11.** `requirements.txt` pins `modal>=1.5.0`, `torch>=2.4.0`, `transformers>=5.19.0`, `accelerate>=0.33.0`, `datasets>=2.20.0`, `numpy>=1.26.0`, `optuna>=3.6` and `pytest>=8.0.0`.
+- **Python 3.11.** `requirements.txt` pins `modal>=1.5.0`, `torch>=2.4.0`, `transformers>=5.19.0`, `accelerate>=0.33.0`, `datasets>=2.20.0`, `numpy>=1.26.0`, `optuna>=3.6`, `peft>=0.18` (LoRA export) and `pytest>=8.0.0`.
 - **Modal** runs all GPU work. A persistent volume, `abliteration-eval-cache`, caches model weights, prompt sets, directions and results across runs.
-- **GPU per run.** Pass `--gpu` to pick the card. bf16 weights take ~2 GB per 1B parameters, so 7–8B fits an L40S, and 27–35B needs an 80 GB card (A100-80GB or H100). Only GPU 0 is used, so multi-GPU strings like `H100:2` waste half the bill.
+- **GPU per run.** Stages default to a B200 (`DEFAULT_GPU` in `modal_app.py`); pass `--gpu` to pick another card. The commands below use `--gpu H100`, which is enough for every model here and cheaper. bf16 weights take ~2 GB per 1B parameters, so 7–8B fits an L40S, and 27–35B needs an 80 GB card (A100-80GB or H100). Only GPU 0 is used, so multi-GPU strings like `H100:2` waste half the bill.
 
 The project uses **Modal Secrets**, not a `.env` file:
 
@@ -246,6 +246,8 @@ The released edit is an optimizer result:
 
 Strengths above 1 over-project, so those writes push slightly *against* the refusal direction. The layer-18 flat edit had KL 0.121; the optimized one has 0.050.
 
+The v1 edit is also published as a [rank-1 LoRA adapter](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-lora) and as [GGUF quants](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-gguf) (Q4_K_M, Q8_0); see [Exports](#exports). Every 35B release is in the [Qwen3.5-35B-A3B Abliterated collection](https://huggingface.co/collections/rajaykumar12959/qwen35-35b-a3b-abliterated-6b19a332b7bff6fcff1d326f).
+
 **Norm-mode search (December 2026).** A 100-trial `optimize --norm-modes none,column,row` run, with the v2 settings (rank-6 subspace, expert profile, KL cap 0.15, same 128-prompt pool), found nothing better than v2. Its best trial was the plain projection: 3.0% optimizer refusal at KL 0.107, against v2's 2.4% at 0.104. Lowest refusal at a given KL:
 
 | KL about | Norm-mode run | v2's run |
@@ -316,6 +318,8 @@ Because the pool uses short replies, optimizer numbers mostly measure hedged ope
 
 Norm preservation and expert damping (the 35B v2 config) are not low-rank. The exporter checks the excess relative SVD tail error beyond `param.dtype` rounding (`max_excess_rel_error`) so `bfloat16` weight quantization noise does not trip the check on rank-k edits, and refuses when it exceeds `--lora-max-error` (1%): raise `--lora-rank`, accept the error, or ship the merged checkpoint. Edited biases are refused outright. PEFT recommends merging adapters on packed experts (`merge_and_unload`) for speed.
 
+Load an adapter on the class the export used, `AutoModelForCausalLM` (the text-only model for Qwen3.5 repos). On `AutoModelForImageTextToText` the decoder sits under `model.language_model`, and PEFT matches `target_parameters` by dotted suffix, so the expert targets would not be found. Adapters are saved with `save_embedding_layers=False`: PEFT's default stores a full copy of the unchanged base embedding whenever the embedding is a LoRA target.
+
 **GGUF (`export-gguf`).** Runs on CPU in its own image with `transformers>=5.19.0` layered on top of llama.cpp's requirements (its requirements pin transformers 4.x, which lacks `Qwen3_5Tokenizer` / `qwen3_5_moe_text`). llama.cpp is built at the commit pinned in `src/export_gguf.py`; its converter registers `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`. The stage writes a BF16 GGUF with `convert_hf_to_gguf.py`, makes each `--quant-types` entry with `llama-quantize`, splits any file over 48 GB into 45 GB parts with `llama-gguf-split` (the Hub rejects files over 50 GB), and writes `/cache/gguf/<checkpoint>/` with `gguf_report.json`. Push it with `--stage push`.
 
 ```bash
@@ -324,7 +328,9 @@ modal run modal_app.py --stage export-lora --model-name Qwen/Qwen3.5-35B-A3B \
 modal run modal_app.py --stage export-gguf --checkpoint-path /cache/checkpoints/<tag>/weight_<name>
 ```
 
-Neither stage has been run on a full-size model yet; the tests use tiny random models and the command builders.
+Both stages have run on the 35B v1 (trial 33). The rank-1 adapter's worst excess error was 0 after subtracting bf16 rounding, and its first-token KL against the edited model was 0.0018 nats (the edit itself is 0.044 from the base). It was exported before the embedding fix above, so the published file is 1.1 GB instead of about 0.1 GB. The GGUF conversion produced Q4_K_M (21.2 GB) and Q8_0 (36.9 GB). Their metadata lists 41 blocks but the file has no MTP layer, because the saved checkpoint drops it; llama.cpp loads such a file as trunk-only. Releases: [LoRA](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-lora), [GGUF](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-gguf).
+
+**GGUF evaluation (`eval-gguf`).** Runs each GGUF in a CUDA `llama-server` built at the same commit and scores it on the core `compare` metrics: refusal by category (graded by the HF base model), Heretic markers, MMLU-Pro from the answer letters' log-probs, and first-token KL against the base. llama-server only returns the top-N log-probs, so KL spreads the remaining mass evenly over the other tokens; the report also gives the KL this approximation alone costs on the base model. Not yet run: the CUDA image build is long, and the run was stopped before it finished.
 
 ---
 
