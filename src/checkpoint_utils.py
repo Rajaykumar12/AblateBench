@@ -17,7 +17,8 @@ def reshard_safetensors(path: str, max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTE
     """Rewrite a sharded safetensors checkpoint at `path` so no shard exceeds
     `max_shard_bytes`, streaming one tensor at a time (peak RAM ~ one output shard,
     never the whole model). Returns False and touches nothing if every shard already
-    fits.
+    fits, or if `path` is not an indexed safetensors checkpoint (e.g. a LoRA adapter
+    or GGUF folder).
 
     Old shards are only deleted after every new shard has been written (under temp
     names), so a crash during the slow streaming phase leaves the original checkpoint
@@ -26,6 +27,8 @@ def reshard_safetensors(path: str, max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTE
     from safetensors.torch import save_file
 
     index_path = os.path.join(path, "model.safetensors.index.json")
+    if not os.path.exists(index_path):
+        return False
     with open(index_path) as f:
         index = json.load(f)
     old_files = sorted(set(index["weight_map"].values()))

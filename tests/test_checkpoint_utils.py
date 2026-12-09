@@ -58,3 +58,8 @@ def test_already_small_shards_are_left_alone(tmp_path):
 
     assert reshard_safetensors(str(tmp_path), max_shard_bytes=1024**2) is False
     assert os.path.getmtime(tmp_path / "model-00001-of-00001.safetensors") == before
+
+
+def test_non_indexed_export_folders_are_left_alone(tmp_path):
+    (tmp_path / "model-Q4_K_M.gguf").write_bytes(b"GGUF")
+    assert reshard_safetensors(str(tmp_path)) is False

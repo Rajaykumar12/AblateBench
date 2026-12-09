@@ -2,7 +2,7 @@
 
 **Find the part of an AI model that makes it refuse, remove it, and measure what changed.**
 
-`Python 3.11` · `PyTorch` · `Transformers` · `Modal` · `NVIDIA H100` · `pytest`
+`Python 3.11` · `PyTorch` · `Transformers` · `Modal` · `NVIDIA H100 / B200` · `pytest`
 
 ## What is this?
 
@@ -35,6 +35,8 @@ Everything runs on rented cloud GPUs through [Modal](https://modal.com), at roug
 ¹ Measured on 292 test prompts with full-length (256-token) answers, and also with the model's "thinking" mode on. If answers are cut at 128 tokens it reads 3.4%, because a few answers open with a disclaimer before complying. The model card reports the 128-token number.
 
 ² Both 35B versions answer every test prompt. They differ in how often an answer opens with a disclaimer: 20.9% for v1 and 4.8% for v2, by [Heretic](https://github.com/p-e-w/heretic)'s keyword count. v1 stays closer to the base model on ordinary prompts. Each model card explains the trade-off.
+
+The 35B v1 also comes as a [LoRA adapter](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-lora) for the original model and as [GGUF files](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-gguf) for llama.cpp, LM Studio and Ollama. All 35B releases are in one [collection](https://huggingface.co/collections/rajaykumar12959/qwen35-35b-a3b-abliterated-6b19a332b7bff6fcff1d326f).
 
 You can chat with the 7B and 27B models in the [Hugging Face Space](https://huggingface.co/spaces/rajaykumar12959/Abliterated).
 
@@ -93,6 +95,7 @@ Released models carry this warning on their model cards. If you deploy one, you 
   - the full command reference
   - per-model results and findings
   - MoE and router-level editing
+  - LoRA adapter and GGUF exports
   - grader design
   - testing
 - **[CONTRIBUTING.md](CONTRIBUTING.md)**: how to set up, test and submit changes
