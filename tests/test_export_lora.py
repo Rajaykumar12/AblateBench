@@ -1,5 +1,6 @@
 """Plan phase 5: LoRA adapter export of an ablation edit."""
 import copy
+import json
 
 import pytest
 import torch
@@ -90,6 +91,7 @@ def test_adapter_reproduces_the_edit_and_survives_save_and_reload(kind, tmp_path
         assert torch.allclose(_logits(peft_model, ids), base_logits, atol=1e-6)
 
     peft_model.save_pretrained(tmp_path)
+    assert json.loads((tmp_path / "adapter_config.json").read_text())["task_type"] == "CAUSAL_LM"
     reloaded = PeftModel.from_pretrained(fresh_base, tmp_path)
     assert torch.allclose(_logits(reloaded, ids), want, atol=1e-4)
     merged = reloaded.merge_and_unload()
@@ -144,6 +146,7 @@ def test_bfloat16_moe_export_tolerates_dtype_rounding_but_still_rejects_damping(
 
     peft_model = build_peft_adapter(model, export)
     peft_model.save_pretrained(tmp_path)
+    assert json.loads((tmp_path / "adapter_config.json").read_text())["task_type"] == "CAUSAL_LM"
     reloaded = PeftModel.from_pretrained(fresh_base, tmp_path)
     ids = torch.randint(0, model.config.vocab_size, (2, 7))
     with torch.no_grad():

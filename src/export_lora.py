@@ -155,7 +155,7 @@ def build_peft_adapter(model: nn.Module, export: LoraExport, verify_tol: float =
     """Wrap `model` (with its original weights) in a PEFT LoRA adapter holding
     `export`'s factors. Returns the PeftModel. Each module's delta, as PEFT computes
     it, is checked against L @ R."""
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, TaskType, get_peft_model
     from peft.tuners.lora.layer import Embedding as LoraEmbedding
     from peft.tuners.lora.layer import Linear as LoraLinear
     from peft.tuners.lora.layer import ParamWrapper
@@ -165,6 +165,7 @@ def build_peft_adapter(model: nn.Module, export: LoraExport, verify_tol: float =
         lora_alpha=export.rank,  # scaling = alpha / r = 1
         lora_dropout=0.0,
         bias="none",
+        task_type=TaskType.CAUSAL_LM,
         target_modules=export.target_modules or None,
         target_parameters=export.target_parameters or None,
     )
