@@ -1830,8 +1830,11 @@ def export_lora_adapter(
     export_report.json, which records how far the adapter's outputs are from the
     edited model's (first-token KL on harmless prompts).
 
-    Load it on the same base class the pipeline uses: AutoModelForImageTextToText for
-    Qwen3.5 repos, otherwise AutoModelForCausalLM, then PeftModel.from_pretrained.
+    Load the base with the class the export used (AutoModelForCausalLM, the
+    text-only model for Qwen3.5 repos), then PeftModel.from_pretrained. On
+    AutoModelForImageTextToText the decoder sits under `model.language_model`, and
+    PEFT would not match the adapter's `model.layers.*` names (target_parameters
+    are matched by dotted suffix).
     For packed MoE experts PEFT recommends merging (`merge_and_unload`) for speed.
     """
     _add_src_to_path()
@@ -1841,7 +1844,7 @@ def export_lora_adapter(
 
     from ablation_config import apply_config
     from eval_kl import first_token_log_probs, mean_kl_divergence
-    from export_lora import build_peft_adapter, compute_lora_export
+    from export_lora import build_peft_adapter, compute_lora_export, save_adapter
 
     model, tokenizer = _load_model_and_tokenizer(model_name)
     directions = torch.load(directions_path, map_location="cuda")
@@ -1874,7 +1877,7 @@ def export_lora_adapter(
     tag = model_name.replace("/", "_")
     out_dir = f"{CACHE_DIR}/adapters/{tag}/lora_{name}"
     os.makedirs(out_dir, exist_ok=True)
-    peft_model.save_pretrained(out_dir)
+    save_adapter(peft_model, out_dir)
     with open(f"{out_dir}/ablation_config.json", "w") as f:
         json.dump(chosen, f, indent=2)
     with open(f"{out_dir}/export_report.json", "w") as f:

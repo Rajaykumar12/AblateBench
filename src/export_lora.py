@@ -151,6 +151,14 @@ def compute_lora_export(
     return export
 
 
+def save_adapter(peft_model, out_dir: str) -> None:
+    """Save only the LoRA factors. PEFT's default ("auto") also saves the full base
+    embedding whenever the embedding is a LoRA target (it assumes the vocabulary
+    was resized); the edit leaves the base embedding unchanged, so that copy would
+    be ~1 GB of unchanged base weights in a ~0.1 GB adapter."""
+    peft_model.save_pretrained(out_dir, save_embedding_layers=False)
+
+
 def build_peft_adapter(model: nn.Module, export: LoraExport, verify_tol: float = 1e-3):
     """Wrap `model` (with its original weights) in a PEFT LoRA adapter holding
     `export`'s factors. Returns the PeftModel. Each module's delta, as PEFT computes

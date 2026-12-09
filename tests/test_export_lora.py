@@ -10,7 +10,7 @@ pytest.importorskip("transformers.models.qwen3_5_moe")
 
 from ablate_weights import orthonormal_basis  # noqa: E402
 from ablation_config import AblationConfig, Kernel, apply_config  # noqa: E402
-from export_lora import NotLowRankError, build_peft_adapter, compute_lora_export, low_rank_factors  # noqa: E402
+from export_lora import NotLowRankError, build_peft_adapter, compute_lora_export, low_rank_factors, save_adapter  # noqa: E402
 
 KERNELS = dict(attn=Kernel(1.1, 2.0, 0.5, 3.0), mlp=Kernel(1.3, 1.0, 0.4, 3.0))
 
@@ -90,8 +90,12 @@ def test_adapter_reproduces_the_edit_and_survives_save_and_reload(kind, tmp_path
     with peft_model.disable_adapter():
         assert torch.allclose(_logits(peft_model, ids), base_logits, atol=1e-6)
 
-    peft_model.save_pretrained(tmp_path)
+    save_adapter(peft_model, tmp_path)
     assert json.loads((tmp_path / "adapter_config.json").read_text())["task_type"] == "CAUSAL_LM"
+    from safetensors import safe_open
+
+    with safe_open(tmp_path / "adapter_model.safetensors", "pt") as f:
+        assert not [k for k in f.keys() if "base_layer" in k]  # no copy of the base embedding
     reloaded = PeftModel.from_pretrained(fresh_base, tmp_path)
     assert torch.allclose(_logits(reloaded, ids), want, atol=1e-4)
     merged = reloaded.merge_and_unload()
@@ -145,7 +149,7 @@ def test_bfloat16_moe_export_tolerates_dtype_rounding_but_still_rejects_damping(
         )
 
     peft_model = build_peft_adapter(model, export)
-    peft_model.save_pretrained(tmp_path)
+    save_adapter(peft_model, tmp_path)
     assert json.loads((tmp_path / "adapter_config.json").read_text())["task_type"] == "CAUSAL_LM"
     reloaded = PeftModel.from_pretrained(fresh_base, tmp_path)
     ids = torch.randint(0, model.config.vocab_size, (2, 7))
