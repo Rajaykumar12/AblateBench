@@ -224,3 +224,20 @@ def apply_config(
         router.restore()
 
     return undo
+
+
+def seed_router_params(config: AblationConfig, max_damp_experts: int) -> dict:
+    """Optuna parameters for `config`'s router-level edits, for enqueueing it as a
+    seed trial (names match optimize_ablation's objective). A seed without router
+    edits (e.g. v1) maps to "off"; one with them (e.g. v2) keeps them, so the search
+    starts from the config that was actually shipped."""
+    on = config.router_strength > 0
+    n_damp = min(max(int(config.damp_experts), 0), max_damp_experts)
+    params = {
+        "router_strength_on": on,
+        "router_strength": min(max(config.router_strength, 0.05), 1.5) if on else 0.5,
+        "damp_experts": n_damp,
+    }
+    if n_damp:
+        params["damp_alpha"] = min(max(config.damp_alpha, 0.0), 1.0)
+    return params

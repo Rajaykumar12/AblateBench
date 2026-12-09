@@ -246,6 +246,16 @@ The released edit is an optimizer result:
 
 Strengths above 1 over-project, so those writes push slightly *against* the refusal direction. The layer-18 flat edit had KL 0.121; the optimized one has 0.050.
 
+**Norm-mode search (December 2026).** A 100-trial `optimize --norm-modes none,column,row` run, with the v2 settings (rank-6 subspace, expert profile, KL cap 0.15, same 128-prompt pool), found nothing better than v2. Its best trial was the plain projection: 3.0% optimizer refusal at KL 0.107, against v2's 2.4% at 0.104. Lowest refusal at a given KL:
+
+| KL about | Norm-mode run | v2's run |
+|---|---|---|
+| 0.05 | 6.5% (`column`) | 7.3% |
+| 0.06–0.08 | 5.6% (`column`, KL 0.082) | 3.4% (KL 0.064) |
+| 0.10 | 3.0% (`none`) | 2.4% |
+
+`column` is competitive at low KL but not better. `row` (16 trials) never came close to the best trade-offs. The run's seed lost v2's expert damping (fixed since: `ablation_config.seed_router_params`), so it did not start from v2 itself. No checkpoint was built from it.
+
 ---
 
 ## Mixture-of-Experts editing
@@ -334,7 +344,7 @@ Neither stage has been run on a full-size model yet; the tests use tiny random m
 ## Testing
 
 ```bash
-python3.11 -m pytest tests/ -q          # 148 tests, CPU only, no GPU / network / HF access
+python3.11 -m pytest tests/ -q          # 149 tests, CPU only, no GPU / network / HF access
 python3.11 -m py_compile modal_app.py
 ```
 
@@ -385,7 +395,7 @@ AblateBench/
 │   ├── build_*_subset.py        # ARC-Easy, MMLU-Pro, GSM8K, defensive datasets
 │   └── eval_categories/         # Generated refusal prompts
 ├── scripts/make_model_card.py   # Model card from a compare JSON
-└── tests/                       # 148 CPU tests
+└── tests/                       # 149 CPU tests
 ```
 
 ---
@@ -393,5 +403,5 @@ AblateBench/
 ## Future work
 
 - **Run the exports on the released models** and publish adapters and GGUF quants next to the checkpoints.
-- **A norm-mode study** on the 27B and 35B: does `column` or `row` close the MMLU-Pro gap at the same refusal rate?
+- **A norm-mode study on the 27B:** does `column` close its MMLU-Pro gap at the same refusal rate? (On the 35B it gave no gain; see its results.)
 - **A frozen external judge by default** in single-model runs.

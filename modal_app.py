@@ -702,7 +702,7 @@ def optimize_ablation(
     import torch
 
     from ablate_weights import NORM_MODES, WeightSnapshot
-    from ablation_config import AblationConfig, Kernel, apply_config
+    from ablation_config import AblationConfig, Kernel, apply_config, seed_router_params
     from eval_kl import first_token_log_probs, mean_kl_divergence
     from eval_refusal import evaluate_refusal_by_category
     from model_utils import get_decoder_layers
@@ -832,7 +832,7 @@ def optimize_ablation(
             s = prev.extra_strengths[i - 1] if i <= len(prev.extra_strengths) else 0.0
             params[f"extra_{i}_on"], params[f"extra_{i}"] = bool(s), (s or 0.5)
         if ranking is not None:
-            params.update({"router_strength_on": False, "router_strength": 0.5, "damp_experts": 0})
+            params.update(seed_router_params(prev, max_damp_experts))
         if len(modes) > 1:
             params["norm_mode"] = prev.norm_mode if prev.norm_mode in modes else modes[0]
         study.enqueue_trial(params)

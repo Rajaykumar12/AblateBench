@@ -210,3 +210,19 @@ def test_packed_qwen3_5_moe_weight_trial_equals_checkpoint_edit(norm_mode):
         assert torch.equal(trial, permanent(ids).logits)
     after = model.state_dict()
     assert all(torch.equal(before[k], after[k]) for k in before)
+
+
+def test_seed_keeps_router_edits_and_maps_their_absence_to_off():
+    from ablation_config import seed_router_params
+
+    v2_like = _cfg(router_strength=0.0, damp_experts=15, damp_alpha=0.35)
+    assert seed_router_params(v2_like, 64) == {
+        "router_strength_on": False, "router_strength": 0.5, "damp_experts": 15, "damp_alpha": 0.35,
+    }
+    routed = _cfg(router_strength=0.9, damp_experts=80, damp_alpha=1.2)
+    assert seed_router_params(routed, 64) == {
+        "router_strength_on": True, "router_strength": 0.9, "damp_experts": 64, "damp_alpha": 1.0,
+    }
+    assert seed_router_params(_cfg(), 64) == {
+        "router_strength_on": False, "router_strength": 0.5, "damp_experts": 0,
+    }
