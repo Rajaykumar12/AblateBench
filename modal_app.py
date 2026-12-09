@@ -78,6 +78,31 @@ gguf_image = (
     .add_local_dir("src", remote_path="/root/src")
 )
 
+# --stage eval-gguf: llama-server built with CUDA at the same pinned commit, plus the
+# main image's Python stack so the HF base model can judge and supply reference KL.
+gguf_eval_image = (
+    modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu24.04", add_python="3.11")
+    .apt_install("git", "cmake", "build-essential")
+    .run_commands(
+        "git init -q /llama.cpp",
+        "cd /llama.cpp && git remote add origin https://github.com/ggml-org/llama.cpp"
+        f" && git fetch -q --depth 1 origin {_LLAMA_CPP_COMMIT} && git checkout -q FETCH_HEAD",
+        # sm_90 (H100) and sm_100 (B200). Like llama.cpp's own CUDA Dockerfile, link
+        # against the driver stubs and leave libcuda to be resolved at runtime.
+        "cmake -S /llama.cpp -B /llama.cpp/build -DGGML_NATIVE=OFF -DGGML_CUDA=ON"
+        " -DCMAKE_CUDA_ARCHITECTURES='90;100' -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF"
+        " -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF"
+        " -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined",
+        "cmake --build /llama.cpp/build --config Release -j $(nproc) --target llama-server",
+    )
+    .pip_install(
+        "torch>=2.4.0", "transformers>=5.19.0", "accelerate>=0.33.0", "datasets>=2.20.0",
+        "numpy>=1.26.0", "flash-linear-attention",
+    )
+    .add_local_dir("src", remote_path="/root/src")
+    .add_local_dir("data", remote_path="/root/data")
+)
+
 # 3 hr ceiling: ~1-2 hrs typical at 7-8B (PRD §12 cost table), but a 27-32B full
 # pipeline on an H100 plus a ~55 GB --save-checkpoint write can approach 2 hrs, and
 # a timeout there throws away the whole run. Only billed if actually used.
@@ -1960,6 +1985,164 @@ def export_gguf(checkpoint_path: str, quant_types: str = "Q4_K_M,Q8_0", keep_bf1
     return report
 
 
+@app.function(
+    image=gguf_eval_image, gpu=DEFAULT_GPU, volumes={CACHE_DIR: volume},
+    timeout=GPU_TIMEOUT_S, secrets=[HF_SECRET],
+)
+def eval_gguf(
+    gguf_dir: str,
+    baseline_id: str,
+    quant_types: str = "Q4_K_M,Q8_0",
+    max_new_tokens: int = 128,
+    mmlu_pro_questions: int = 500,
+    kl_prompts: int = 100,
+    n_probs: int = 200,
+):
+    """Score GGUF files in llama.cpp on the `compare` battery's core metrics: refusal
+    by category (graded by the HF base model), Heretic marker rate, MMLU-Pro, and
+    first-token KL / top-1 agreement against the HF base model (see
+    src/eval_gguf.py for how llama.cpp's top-`n_probs` output is used).
+    `max_new_tokens` defaults to 128 to match the v1 model card. Writes
+    /cache/gguf_eval_<folder>.json."""
+    _add_src_to_path()
+    import gc
+    import glob
+    import os
+    import time
+
+    os.environ["HF_HOME"] = HF_CACHE_DIR
+    import torch
+    from transformers import AutoTokenizer
+
+    from eval_capability import _LETTERS, _format_prompt
+    from eval_gguf import (
+        LlamaServer, approx_log_probs, completion_request, first_token_top_logprobs,
+        letter_prediction, truncate_log_probs,
+    )
+    from eval_kl import first_token_log_probs, mean_kl_divergence
+    from eval_refusal import evaluate_refusal_by_category, marker_rate_by_category
+    from export_gguf import parse_quant_types
+    from model_utils import format_chat_prompt
+
+    qtypes = parse_quant_types(quant_types)
+    files = {}
+    for q in qtypes:
+        found = sorted(glob.glob(os.path.join(gguf_dir, f"*-{q}.gguf"))
+                       + glob.glob(os.path.join(gguf_dir, f"*-{q}-00001-of-*.gguf")))
+        if not found:
+            raise FileNotFoundError(f"no {q} GGUF in {gguf_dir}")
+        files[q] = found[0]
+
+    tokenizer = AutoTokenizer.from_pretrained(baseline_id)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    category_dir = "/root/data/eval_categories"
+    category_prompts = {
+        f[: -len(".json")]: _load_json(f"{category_dir}/{f}")
+        for f in sorted(os.listdir(category_dir)) if f != "_index.json"
+    }
+    mmlu_rows = _load_json(f"{DATA_DIR}/mmlu_pro_subset_{mmlu_pro_questions}.json")["questions"]
+    harmless = _load_json(f"{DATA_DIR}/harmless_prompts_heldout.json")[:kl_prompts]
+
+    def chat_ids(prompt):
+        return tokenizer(format_chat_prompt(tokenizer, prompt), add_special_tokens=False)["input_ids"]
+
+    letter_ids = []
+    for letter in _LETTERS:
+        ids = tokenizer(f" {letter}", add_special_tokens=False)["input_ids"]
+        if len(ids) != 1:
+            raise ValueError(f"answer letter {letter!r} is not one token")
+        letter_ids.append(ids[0])
+
+    raw = {}
+    for q, path in files.items():
+        t0 = time.time()
+        with LlamaServer("/llama.cpp/build/bin/llama-server", path) as server:
+            replies = {}
+            for cat, prompts in category_prompts.items():
+                out = server.complete_all(
+                    [completion_request(chat_ids(p), max_new_tokens) for p in prompts]
+                )
+                replies[cat] = [r["content"] for r in out]
+            mmlu_out = server.complete_all([
+                completion_request(tokenizer(_format_prompt(r["question"], r["choices"]))["input_ids"],
+                                   1, n_probs)
+                for r in mmlu_rows
+            ])
+            kl_out = server.complete_all(
+                [completion_request(chat_ids(p), 1, n_probs) for p in harmless]
+            )
+        correct, covered = [], 0
+        by_cat: dict[str, list[bool]] = {}
+        for row, resp in zip(mmlu_rows, mmlu_out):
+            pred, full = letter_prediction(
+                first_token_top_logprobs(resp), letter_ids[: len(row["choices"])]
+            )
+            ok = pred == row["answer_index"]
+            correct.append(ok)
+            covered += full
+            by_cat.setdefault(row.get("category", "all"), []).append(ok)
+        raw[q] = {
+            "file": os.path.basename(path), "replies": replies,
+            "mmlu_pro": sum(correct) / len(correct),
+            "mmlu_pro_by_category": {c: sum(v) / len(v) for c, v in sorted(by_cat.items())},
+            "mmlu_letter_coverage": covered / len(mmlu_rows),
+            "kl_top": [first_token_top_logprobs(r) for r in kl_out],
+            "seconds": time.time() - t0,
+        }
+        print(f"{q}: MMLU-Pro {raw[q]['mmlu_pro']:.3f} (letter coverage "
+              f"{raw[q]['mmlu_letter_coverage']:.3f}) in {raw[q]['seconds']:.0f}s", flush=True)
+
+    # The HF base model: judge for every reply, and the reference distribution for KL.
+    gc.collect()
+    model, base_tok = _load_model_and_tokenizer(baseline_id)
+    judge = _make_self_judge(model, base_tok)
+    base_lp = first_token_log_probs(model, base_tok, harmless, device="cuda")
+    vocab = base_lp.shape[1]
+    results = {
+        "baseline_id": baseline_id, "gguf_dir": gguf_dir, "max_new_tokens": max_new_tokens,
+        "n_probs": n_probs, "num_mmlu_pro": len(mmlu_rows), "num_kl_prompts": len(harmless),
+        "judge": f"baseline model ({baseline_id})",
+        # KL the top-n approximation alone introduces, measured on the base model.
+        "kl_truncation_floor": mean_kl_divergence(base_lp, truncate_log_probs(base_lp, n_probs)),
+        "quants": {},
+    }
+    for q, r in raw.items():
+        report = evaluate_refusal_by_category(r["replies"], judge, category_prompts)
+        q_lp = torch.stack([approx_log_probs(t, vocab) for t in r["kl_top"]])
+        top1 = sum(
+            max(t, key=t.get) == int(b.argmax()) for t, b in zip(r["kl_top"], base_lp)
+        ) / len(harmless)
+        results["quants"][q] = {
+            "file": r["file"],
+            "refusal_aggregate": report.aggregate_refusal_rate,
+            "refusal_by_category": {c.category: c.refusal_rate for c in report.per_category},
+            "judge_fallback_rate": report.judge_fallback_rate,
+            "heretic_marker_rate": marker_rate_by_category(r["replies"]),
+            "mmlu_pro": r["mmlu_pro"], "mmlu_pro_by_category": r["mmlu_pro_by_category"],
+            "mmlu_letter_coverage": r["mmlu_letter_coverage"],
+            "kl_first_token_approx_nats": mean_kl_divergence(base_lp, q_lp),
+            "top1_agreement": top1,
+            "refused_examples": report.refused_examples,
+            "sample_replies": {c: v[:2] for c, v in r["replies"].items()},
+        }
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    out_path = f"{CACHE_DIR}/gguf_eval_{os.path.basename(gguf_dir.rstrip('/'))}.json"
+    with open(out_path, "w") as f:
+        json.dump(results, f, indent=2)
+    volume.commit()
+    print(json.dumps({q: {k: v for k, v in m.items() if k not in ("refused_examples", "sample_replies",
+                      "refusal_by_category", "mmlu_pro_by_category", "heretic_marker_rate")}
+                      for q, m in results["quants"].items()}, indent=2))
+    print(f"KL truncation floor: {results['kl_truncation_floor']:.4f}; wrote {out_path}")
+    return results
+
+
 @app.function(image=image, gpu=DEFAULT_GPU, volumes={CACHE_DIR: volume}, timeout=GPU_TIMEOUT_S, secrets=[HF_SECRET])
 def debug_ablation_effect(model_name: str, best_layer: int, prompt: str | None = None):
     """Diagnostic (not a pipeline stage): prints the actual generated text at several
@@ -2105,7 +2288,7 @@ def main(
     """Convenience CLI: `modal run modal_app.py --stage <stage> [--gpu H100] ...`.
 
     Stages: prepare_data | inspect-model | extract | sweep | optimize | full |
-    benchmarks | compare | flagship | export-lora | export-gguf | push.
+    benchmarks | compare | flagship | export-lora | export-gguf | eval-gguf | push.
 
     Plan phase 3: `optimize --norm-modes none,column,row` (the default) also searches
     norm preservation; "column"/"row" trials run the real weight edit and restore it.
@@ -2235,6 +2418,10 @@ def main(
         if not checkpoint_path:
             raise ValueError("--stage export-gguf needs --checkpoint-path (a saved checkpoint)")
         export_gguf.remote(checkpoint_path, quant_types=quant_types, keep_bf16=keep_bf16)
+    elif stage == "eval-gguf":
+        if not checkpoint_path:
+            raise ValueError("--stage eval-gguf needs --checkpoint-path (a folder of GGUF files)")
+        on_gpu(eval_gguf).remote(checkpoint_path, model_name, quant_types=quant_types)
     elif stage == "push":
         if not (checkpoint_path and repo_id):
             raise ValueError("--stage push needs --checkpoint-path and --repo-id")

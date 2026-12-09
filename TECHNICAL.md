@@ -60,6 +60,7 @@ Every stage is a Modal function in `modal_app.py`. The `main` entrypoint runs on
 | `flagship` | GPU | Smoke test that extraction and both ablation methods hold at 30B+ |
 | `export-lora` | GPU | Exports an optimizer result as a PEFT LoRA adapter on the base model (see [Exports](#exports)) |
 | `export-gguf` | CPU | Converts a saved checkpoint to GGUF with a pinned llama.cpp and quantizes it (default Q4_K_M and Q8_0) |
+| `eval-gguf` | GPU | Runs GGUF files in a CUDA llama-server and scores refusal (graded by the HF base model), Heretic markers, MMLU-Pro and approximate first-token KL against the base. Not yet run |
 | `push` | CPU | Reshards any shard over 5 GB (streaming), then uploads the checkpoint folder to the Hub, **private by default** |
 
 ---
@@ -333,7 +334,7 @@ Neither stage has been run on a full-size model yet; the tests use tiny random m
 ## Testing
 
 ```bash
-python3.11 -m pytest tests/ -q          # 141 tests, CPU only, no GPU / network / HF access
+python3.11 -m pytest tests/ -q          # 148 tests, CPU only, no GPU / network / HF access
 python3.11 -m py_compile modal_app.py
 ```
 
@@ -369,6 +370,7 @@ AblateBench/
 │   ├── moe_router.py            # Routing profile, router orthogonalization, expert damping
 │   ├── export_lora.py           # Edit -> SVD factors -> PEFT LoRA adapter, with verification
 │   ├── export_gguf.py           # llama.cpp convert / quantize / split commands, pinned commit
+│   ├── eval_gguf.py             # llama-server runner and top-N log-prob helpers for eval-gguf
 │   ├── ablate_ara.py            # Experimental arbitrary-rank optimizer
 │   ├── rescale.py               # Trade-off curve bookkeeping
 │   ├── eval_refusal.py          # Two-tier grader, Heretic markers, thinking split
@@ -383,7 +385,7 @@ AblateBench/
 │   ├── build_*_subset.py        # ARC-Easy, MMLU-Pro, GSM8K, defensive datasets
 │   └── eval_categories/         # Generated refusal prompts
 ├── scripts/make_model_card.py   # Model card from a compare JSON
-└── tests/                       # 141 CPU tests
+└── tests/                       # 148 CPU tests
 ```
 
 ---
