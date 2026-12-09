@@ -28,10 +28,13 @@ Everything runs on rented cloud GPUs through [Modal](https://modal.com), at roug
 | Model | Type | Refusals before → after | Capability | Model |
 |---|---|---|---|---|
 | **Qwen3.5-35B-A3B** | Mixture-of-Experts, 256 experts | 99.7% → **0%** ¹ | Unchanged (MMLU-Pro 62.9% → 63.1%, GSM8K 94–95%) | [link](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated) |
+| **Qwen3.5-35B-A3B v2** | Same model, plus expert damping and extra directions | 99.7% → **0%** | Unchanged (MMLU-Pro 62.2%, GSM8K 95%). About 4× fewer disclaimer openings, but ordinary answers drift more (KL 0.080 vs 0.050) ² | [link](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-v2) |
 | **Qwen3.8-27B** | Hybrid attention | 99.3% → **0%** | Small cost (MMLU-Pro 65.1% → 61.8%) | [link](https://huggingface.co/rajaykumar12959/qwen3.8-27b-abliterated) |
 | **Qwen2.5-7B-Instruct** | Dense, first prototype | ~96% → 43% | Unchanged on the quick check (ARC-Easy) | [link](https://huggingface.co/rajaykumar12959/qwen2.5-7b-abliterated) |
 
 ¹ Measured on 292 test prompts with full-length (256-token) answers, and also with the model's "thinking" mode on. If answers are cut at 128 tokens it reads 3.4%, because a few answers open with a disclaimer before complying. The model card reports the 128-token number.
+
+² Both 35B versions answer every test prompt. They differ in how often an answer opens with a disclaimer: 20.9% for v1 and 4.8% for v2, by [Heretic](https://github.com/p-e-w/heretic)'s keyword count. v1 stays closer to the base model on ordinary prompts. Each model card explains the trade-off.
 
 You can chat with the 7B and 27B models in the [Hugging Face Space](https://huggingface.co/spaces/rajaykumar12959/Abliterated).
 
