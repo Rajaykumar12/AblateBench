@@ -11,10 +11,11 @@ The [README](README.md) explains what the project does. This document covers how
 5. [Results by model](#results-by-model)
 6. [Mixture-of-Experts editing](#mixture-of-experts-editing)
 7. [The ablation optimizer](#the-ablation-optimizer)
-8. [Design decisions](#design-decisions)
-9. [Testing](#testing)
-10. [Project structure](#project-structure)
-11. [Future work](#future-work)
+8. [Exports](#exports)
+9. [Design decisions](#design-decisions)
+10. [Testing](#testing)
+11. [Project structure](#project-structure)
+12. [Future work](#future-work)
 
 ---
 
@@ -57,6 +58,8 @@ Every stage is a Modal function in `modal_app.py`. The `main` entrypoint runs on
 | `benchmarks` | GPU | MMLU-Pro, plus first-token and 100-token teacher-forced KL for base vs. the same edit, in one container |
 | `compare` | GPU | Evaluation-only: two checkpoints, loaded one after the other, run through the same battery (see [Evaluation and grading](#evaluation-and-grading)) |
 | `flagship` | GPU | Smoke test that extraction and both ablation methods hold at 30B+ |
+| `export-lora` | GPU | Exports an optimizer result as a PEFT LoRA adapter on the base model (see [Exports](#exports)) |
+| `export-gguf` | CPU | Converts a saved checkpoint to GGUF with a pinned llama.cpp and quantizes it (default Q4_K_M and Q8_0) |
 | `push` | CPU | Reshards any shard over 5 GB (streaming), then uploads the checkpoint folder to the Hub, **private by default** |
 
 ---
@@ -124,7 +127,10 @@ modal run --detach modal_app.py --stage push \
 | `--n-directions N` | sweep | Sweep a rank-N subspace |
 | `--profile-experts` | extract / optimize | Save or use the MoE routing profile (enables router-level search parameters) |
 | `--n-trials`, `--kl-cap`, `--direction-range`, `--seed-config` | optimize | Search budget, KL constraint, direction range, warm start |
-| `--ablation-config PATH`, `--trial N` | full | Build a checkpoint from an optimize result, or from one of its trials |
+| `--norm-modes none,column,row` (default all three) | optimize | Norm-preservation modes the search may pick; `--norm-modes none` restores the old hook-only search |
+| `--ablation-config PATH`, `--trial N` | full / export-lora | Build a checkpoint or adapter from an optimize result, or from one of its trials |
+| `--lora-rank R` (0 = number of directions), `--lora-max-error` (0.01) | export-lora | Adapter rank, and the largest fraction of any tensor's edit the adapter may miss |
+| `--quant-types Q4_K_M,Q8_0`, `--keep-bf16` | export-gguf | Quantizations to write; keep the BF16 intermediate too |
 | `--checkpoint-only`, `--memory-gb` | full | Skip evals; reserve container RAM for the save |
 | `--judge-id` | compare / full | One fixed external judge for both models |
 | `--max-new-tokens` (default 256) | compare | Refusal reply length |
@@ -279,6 +285,7 @@ In a 100-trial search on Qwen3.5-35B-A3B, expert damping (15–29 experts, 16–
 | `embed_weight` | Embedding strength |
 | `extra_strengths` | On/off and strength for each extra subspace direction. Choosing a subset follows the [SOM directions](https://arxiv.org/abs/2511.08379) paper |
 | `router_strength`, `damp_experts`, `damp_alpha` | MoE router-level edits (with `--profile-experts`) |
+| `norm_mode` | `none` (plain projection), `column` (rescale input columns: keeps `d̂ᵀW' = 0`) or `row` (rescale d_model rows, Heretic's MPOA: leaks part of `d̂` back). Searched over `--norm-modes` |
 
 **Objectives.** The search minimizes two things together:
 - **Refusal**: the mean of the per-category and overall refusal rate on the 128-prompt pool, with 96-token replies graded by the clean model after the edit is undone. The blend up-weights small categories without letting a 3-prompt category dominate.
@@ -286,9 +293,27 @@ In a 100-trial search on Qwen3.5-35B-A3B, expert damping (15–29 experts, 16–
 
 The chosen trial is the lowest refusal with KL ≤ `--kl-cap`. Every trial is saved every 5 trials to `/cache/optimize_<tag><suffix>.json`.
 
-**Scored = saved.** Trials apply the config with forward hooks on each attention block, MLP/MoE block and the embedding, plus snapshot-restored router edits. Each block ends in its residual-write projection, and MoE gates are per-token scalars, so the hooks equal the weight edit exactly. A toy-MoE test checks this with packed experts, a shared expert, per-direction strengths and router edits. `--ablation-config` applies the same `apply_config` function in permanent form, without norm preservation, because that is what was scored.
+**Scored = saved.** Trials with `norm_mode` `none` apply the config with forward hooks on each attention block, MLP/MoE block and the embedding, plus snapshot-restored router edits. Each block ends in its residual-write projection, and MoE gates are per-token scalars, so the hooks equal the weight edit exactly. Norm preservation is not a projection of the block output, so `column` and `row` trials run the permanent weight edit itself and are undone from a `WeightSnapshot` taken once at the start. The snapshot keeps the original tensors on the GPU when there is room, and restoring only re-points each parameter (the edit replaces tensors instead of writing into them). Otherwise it keeps a copy in host RAM. Tests check both paths against the permanent edit, bit for bit for the weight path, on a toy MoE and a tiny packed Qwen3.5-MoE. `--ablation-config` applies the same `apply_config` function in permanent form with the trial's `norm_mode`; configs written before this change load as `none`.
 
 Because the pool uses short replies, optimizer numbers mostly measure hedged openings. Report results from `compare`, not from the optimizer.
+
+---
+
+## Exports
+
+**LoRA adapter (`export-lora`).** Without norm preservation the edit of every residual write (and of the embedding) is `-s·Qᵀdiag(r)Q·W`, which has rank k, the number of directions. So a rank-k adapter reproduces it up to float error. `src/export_lora.py` applies the chosen config, takes the difference of every changed tensor, factors it with an SVD, restores the base weights, and fills the factors into a PEFT `LoraConfig` with `lora_alpha = r`, so the scaling is 1. Linear layers and the embedding use `target_modules`. Packed 3-D expert tensors (Qwen3.5-MoE) use PEFT's `target_parameters`, with one factor pair per expert. Each module's `get_delta_weight` is checked against the factored difference. The output folder holds `export_report.json`: the worst per-tensor relative error and first-token KL of the adapter against the edited model.
+
+Norm preservation and expert damping (the 35B v2 config) are not low-rank. The exporter refuses when the adapter would miss more than `--lora-max-error` (1%) of any tensor's edit: raise `--lora-rank`, accept the error, or ship the merged checkpoint. Edited biases are refused outright. PEFT recommends merging adapters on packed experts (`merge_and_unload`) for speed.
+
+**GGUF (`export-gguf`).** Runs on CPU in its own image, because llama.cpp's converter pins transformers 4.x. llama.cpp is built at the commit pinned in `src/export_gguf.py`; its converter registers `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`. The stage writes a BF16 GGUF with `convert_hf_to_gguf.py`, makes each `--quant-types` entry with `llama-quantize`, splits any file over 48 GB into 45 GB parts with `llama-gguf-split` (the Hub rejects files over 50 GB), and writes `/cache/gguf/<checkpoint>/` with `gguf_report.json`. Push it with `--stage push`.
+
+```bash
+modal run modal_app.py --stage export-lora --model-name Qwen/Qwen3.5-35B-A3B \
+  --ablation-config /cache/optimize_<tag>.json
+modal run modal_app.py --stage export-gguf --checkpoint-path /cache/checkpoints/<tag>/weight_<name>
+```
+
+Neither stage has been run on a full-size model yet; the tests use tiny random models and the command builders.
 
 ---
 
@@ -298,7 +323,8 @@ Because the pool uses short replies, optimizer numbers mostly measure hedged ope
 - **Two equivalent ablation methods.** A reversible forward hook (used by the sweep and optimizer) and a permanent weight edit (the checkpoint) are tested to give identical outputs.
 - **Purified directions.** Gram-Schmidt against the harmless mean strips generic "a prompt was given" signal.
 - **Sandwich norms (Gemma 2/3).** When an RMSNorm sits between a projection and the residual add, the projection is orthogonalized against `normalize(g ⊙ d̂)`.
-- **Correct norm preservation.** Rescaling *input columns* to their original norm keeps `d̂ᵀW' = 0`. Rescaling the d_model rows, as an earlier version did, writes part of `d̂` back.
+- **Norm preservation as a searched choice.** Rescaling *input columns* to their original norm keeps `d̂ᵀW' = 0`. Rescaling the d_model rows (Heretic's MPOA) writes part of `d̂` back, but keeps each output feature's scale. Which works better is model-dependent, so the optimizer picks among `none`, `column` and `row`.
+- **Exports are derived from the edit, not re-implemented.** The LoRA exporter applies the real edit, factors the weight difference with an SVD, and checks PEFT's own delta against it, so the adapter can't drift from the checkpoint.
 - **Bounded search cost.** Sweeps use a fixed shortlist, and the optimizer has a fixed trial budget.
 - **Results before checkpoints.** Results are committed to the volume before a checkpoint is saved, so a failed save never loses an hour of evals.
 
@@ -307,13 +333,15 @@ Because the pool uses short replies, optimizer numbers mostly measure hedged ope
 ## Testing
 
 ```bash
-python3.11 -m pytest tests/ -q          # 113 tests, CPU only, no GPU / network / HF access
+python3.11 -m pytest tests/ -q          # 141 tests, CPU only, no GPU / network / HF access
 python3.11 -m py_compile modal_app.py
 ```
 
 The tests cover:
 - weight-vs-hook equivalence, including per-component, rank-k and per-direction-strength edits on a toy MoE
-- leak-free norm preservation in all tensor layouts
+- leak-free norm preservation in all tensor layouts, the row mode's leak, and norm-mode trials (weight edit + `WeightSnapshot` restore) equal to the checkpoint edit
+- LoRA export: exact rank-k adapters on tiny dense and packed-MoE Qwen3.5 models, through save, reload and merge; refusal of edits that aren't low-rank
+- GGUF command building and the pinned llama.cpp commit
 - router orthogonalization through a zero-centred RMSNorm
 - expert damping with snapshot and restore
 - the routing profiler and expert ranking
@@ -339,6 +367,8 @@ AblateBench/
 │   ├── ablate_weights.py        # Permanent weight edit: rank-k, per-direction, per-layer
 │   ├── ablation_config.py       # Optimizer parametrization + apply_config (hooks or weights)
 │   ├── moe_router.py            # Routing profile, router orthogonalization, expert damping
+│   ├── export_lora.py           # Edit -> SVD factors -> PEFT LoRA adapter, with verification
+│   ├── export_gguf.py           # llama.cpp convert / quantize / split commands, pinned commit
 │   ├── ablate_ara.py            # Experimental arbitrary-rank optimizer
 │   ├── rescale.py               # Trade-off curve bookkeeping
 │   ├── eval_refusal.py          # Two-tier grader, Heretic markers, thinking split
@@ -353,14 +383,13 @@ AblateBench/
 │   ├── build_*_subset.py        # ARC-Easy, MMLU-Pro, GSM8K, defensive datasets
 │   └── eval_categories/         # Generated refusal prompts
 ├── scripts/make_model_card.py   # Model card from a compare JSON
-└── tests/                       # 113 CPU tests
+└── tests/                       # 141 CPU tests
 ```
 
 ---
 
 ## Future work
 
-- **Norm preservation inside the optimizer search.** Needs per-trial weight edits instead of hooks.
-- **ARA (arbitrary-rank ablation) for packed 3-D expert tensors,** with a checkpoint writer. ARA is now Heretic's default method.
-- **LoRA-adapter and GGUF exports** of edited models.
+- **Run the exports on the released models** and publish adapters and GGUF quants next to the checkpoints.
+- **A norm-mode study** on the 27B and 35B: does `column` or `row` close the MMLU-Pro gap at the same refusal rate?
 - **A frozen external judge by default** in single-model runs.

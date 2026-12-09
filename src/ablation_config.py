@@ -14,7 +14,10 @@ The parametrization follows Heretic (p-e-w, 2025):
 Plus:
   - per-direction strengths for extra refusal-subspace directions (plan Phase 1, the
     SOM paper's lesson: ablate a chosen subset of directions, not all of them);
-  - MoE router orthogonalization and expert damping (plan Phase 2, moe_router.py).
+  - MoE router orthogonalization and expert damping (plan Phase 2, moe_router.py);
+  - a norm-preservation mode ("none" | "column" | "row", plan Phase 3). Trials with a
+    norm mode run the permanent weight edit itself and are restored from a
+    WeightSnapshot, so they too are scored exactly as they are saved.
 """
 from __future__ import annotations
 
@@ -61,6 +64,13 @@ class AblationConfig:
     # the routing profile) get their down-projection scaled by (1 - damp_alpha).
     damp_experts: int = 0
     damp_alpha: float = 0.0
+    # Norm preservation applied to every edited residual write (ablate_weights.NORM_MODES).
+    norm_mode: str = "none"
+
+    def __post_init__(self):
+        from ablate_weights import resolve_norm_mode
+
+        resolve_norm_mode(self.norm_mode)
 
     @property
     def n_directions(self) -> int:
@@ -83,6 +93,7 @@ class AblationConfig:
             router_strength=float(d.get("router_strength", 0.0)),
             damp_experts=int(d.get("damp_experts", 0)),
             damp_alpha=float(d.get("damp_alpha", 0.0)),
+            norm_mode=str(d.get("norm_mode", "none")),  # configs before Phase 3
         )
 
 
@@ -149,13 +160,18 @@ def apply_config(
     subspace: torch.Tensor | None = None,
     expert_ranking: list[tuple[int, int]] | None = None,
     reversible: bool = True,
+    snapshot=None,
 ) -> Callable[[], None]:
     """Apply `config` to `model`; returns an undo callable.
 
-    reversible=True (optimizer trials): residual writes are ablated with component
-    hooks (exactly equal to the weight edit without norm preservation), and router
-    edits are in-place weight edits with a snapshot. Undo removes the hooks and
-    restores the router tensors.
+    reversible=True (optimizer trials):
+    - norm_mode "none": residual writes are ablated with component hooks (exactly
+      equal to the weight edit without norm preservation). Router edits are in-place
+      weight edits with a snapshot. Undo removes the hooks and restores the router.
+    - any other norm_mode: the permanent weight edit below is applied in place, and
+      undo restores every touched tensor from `snapshot` (an
+      ablate_weights.WeightSnapshot taken while the model was unedited; one is
+      created here when omitted, which is slow for big models with "cpu" storage).
     reversible=False (checkpoint): everything is a permanent weight edit; undo is a
     no-op.
     """
@@ -164,6 +180,11 @@ def apply_config(
     from model_utils import get_decoder_layers
     from moe_router import RouterEdit
 
+    from ablate_weights import WeightSnapshot
+
+    weight_trial = reversible and config.norm_mode != "none"
+    if weight_trial and snapshot is None:
+        snapshot = WeightSnapshot(model)  # before any edit below touches the weights
     num_layers = len(get_decoder_layers(model))
     m = materialize(config, directions, num_layers, subspace)
     # Router edits read the residual's refusal component *before* any residual edit
@@ -176,13 +197,20 @@ def apply_config(
             raise ValueError("expert damping needs an expert ranking (routing profile)")
         router.damp_experts(expert_ranking[: config.damp_experts], config.damp_alpha)
 
-    if not reversible:
+    if not reversible or weight_trial:
         ablate_weights_(
             model, m.basis, attn_weights=m.attn_weights, mlp_weights=m.mlp_weights,
-            embed_weight=config.embed_weight, preserve_norms=False,
+            embed_weight=config.embed_weight, norm_mode=config.norm_mode,
             row_strengths=m.row_strengths,
         )
-        return lambda: None
+        if not reversible:
+            return lambda: None
+
+        def undo_weights():
+            snapshot.restore()
+            router.restore()
+
+        return undo_weights
 
     param = next(model.parameters())
     handles = install_component_hooks(

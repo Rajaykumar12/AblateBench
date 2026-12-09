@@ -51,9 +51,29 @@ image = (
         # without it transformers falls back to a much slower PyTorch reference.
         "flash-linear-attention",
         "optuna>=3.6",  # --stage optimize (TPE search over ablation configs)
+        "peft>=0.18",  # --stage export-lora (target_parameters for packed MoE experts)
     )
     .add_local_dir("src", remote_path="/root/src")
     .add_local_dir("data", remote_path="/root/data")
+)
+
+# --stage export-gguf: llama.cpp's converter pins its own transformers 4.x, so it gets
+# a separate CPU image with llama.cpp built at the commit pinned in src/export_gguf.py.
+_LLAMA_CPP_COMMIT = "279ba5e94eafd82b0ef120dcfae8ba09af4ddc12"  # = export_gguf.LLAMA_CPP_COMMIT
+gguf_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("git", "cmake", "build-essential")
+    .run_commands(
+        "git init -q /llama.cpp",
+        "cd /llama.cpp && git remote add origin https://github.com/ggml-org/llama.cpp"
+        f" && git fetch -q --depth 1 origin {_LLAMA_CPP_COMMIT} && git checkout -q FETCH_HEAD",
+        "cmake -S /llama.cpp -B /llama.cpp/build -DGGML_NATIVE=OFF -DLLAMA_OPENSSL=OFF"
+        " -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF",
+        "cmake --build /llama.cpp/build --config Release -j 8 --target llama-quantize llama-gguf-split",
+        "pip install -r /llama.cpp/requirements/requirements-convert_hf_to_gguf.txt",
+        "pip install /llama.cpp/gguf-py",
+    )
+    .add_local_dir("src", remote_path="/root/src")
 )
 
 # 3 hr ceiling: ~1-2 hrs typical at 7-8B (PRD §12 cost table), but a 27-32B full
@@ -229,6 +249,38 @@ def inspect_model(model_name: str):
 def _load_json(path: str):
     with open(path) as f:
         return json.load(f)
+
+
+def _load_ablation_choice(ablation_config_path: str, trial: int = -1, subspace_path: str = ""):
+    """Read an optimize JSON and return (record, AblationConfig, subspace, expert
+    ranking, name) for its chosen trial (`trial` >= 0 overrides the auto-pick).
+    `name` is the JSON's file stem plus `_t<N>` for an explicit trial; the checkpoint
+    and adapter folders are named after it."""
+    import os
+
+    import torch
+
+    from ablation_config import AblationConfig
+
+    opt = _load_json(ablation_config_path)
+    chosen = opt["best"]
+    if trial >= 0:
+        chosen = next(r for r in opt["trials"] if r["trial"] == trial)
+    config = AblationConfig.from_dict(chosen["config"])
+    subspace_file = subspace_path or opt.get("subspace_path") or ""
+    subspace = (
+        torch.load(subspace_file, map_location="cuda") if config.n_directions > 1 else None
+    )
+    ranking = None
+    if config.damp_experts:
+        profile_file = opt.get("expert_profile_path") or ""
+        if not profile_file:
+            raise ValueError("config damps experts but the optimize JSON names no expert profile")
+        ranking = [tuple(p) for p in torch.load(profile_file)["ranking"]]
+    name = os.path.splitext(os.path.basename(ablation_config_path))[0]
+    if trial >= 0:
+        name += f"_t{trial}"
+    return chosen, config, subspace, ranking, name
 
 
 def _save_checkpoint(model, tokenizer, path: str) -> None:
@@ -582,6 +634,7 @@ def optimize_ablation(
     max_damp_experts: int = 64,
     result_suffix: str = "",
     seed: int = 0,
+    norm_modes: str = "none,column,row",
 ):
     """Heretic-style TPE search over ablation configs (ablation_config.AblationConfig).
     Each trial applies a config reversibly (component hooks for residual writes,
@@ -605,6 +658,13 @@ def optimize_ablation(
         number of top refusal-associated experts to damp and by how much
     `seed_config_path`: an earlier optimize JSON; its best config is enqueued as trial
     0 so the search starts from the known-good point.
+    `norm_modes` (plan phase 3): comma-separated norm-preservation modes to search
+    over ("none", "column", "row"; see ablate_weights.orthogonalize_matrix). Trials
+    with "column" or "row" apply the permanent weight edit itself and restore the
+    model from a WeightSnapshot afterwards, so what is scored is exactly what `full
+    --ablation-config` saves. The snapshot keeps the original residual-write tensors
+    on the GPU when there is room (no copy on restore), else in host RAM (raise
+    --memory-gb, ~1x the residual-write weights).
     """
     _add_src_to_path()
     import os
@@ -614,6 +674,7 @@ def optimize_ablation(
     import optuna
     import torch
 
+    from ablate_weights import NORM_MODES, WeightSnapshot
     from ablation_config import AblationConfig, Kernel, apply_config
     from eval_kl import first_token_log_probs, mean_kl_divergence
     from eval_refusal import evaluate_refusal_by_category
@@ -648,8 +709,21 @@ def optimize_ablation(
     judge_fn = _make_self_judge(model, tokenizer)
     base_log_probs = first_token_log_probs(model, tokenizer, harmless, device="cuda")
 
+    modes = [m.strip() for m in norm_modes.split(",") if m.strip()]
+    if not modes or any(m not in NORM_MODES for m in modes):
+        raise ValueError(f"--norm-modes must list some of {NORM_MODES}, got {norm_modes!r}")
+    snapshot = None
+    if any(m != "none" for m in modes):
+        snapshot = WeightSnapshot(model)
+        print(
+            f"Norm-mode trials restore from a {snapshot.storage} snapshot of "
+            f"{snapshot.nbytes / 1024**3:.1f} GB of residual-write weights"
+        )
+
     def score(config: AblationConfig):
-        undo = apply_config(model, config, directions, subspace, ranking, reversible=True)
+        undo = apply_config(
+            model, config, directions, subspace, ranking, reversible=True, snapshot=snapshot
+        )
         try:
             responses = _generate(
                 model, tokenizer, harmful, max_new_tokens=max_new_tokens, batch_size=32
@@ -692,6 +766,7 @@ def optimize_ablation(
             mlp=kernel(trial, "mlp"),
             embed_weight=trial.suggest_float("embed_weight", 0.0, 1.0),
             extra_strengths=[switched(trial, f"extra_{i}", 0.05, 1.5) for i in range(1, n_extra + 1)],
+            norm_mode=trial.suggest_categorical("norm_mode", modes) if len(modes) > 1 else modes[0],
         )
         if ranking is not None:
             config.router_strength = switched(trial, "router_strength", 0.05, 1.5)
@@ -709,7 +784,7 @@ def optimize_ablation(
             f"trial {trial.number:3d}: refusal={macro:.3f} (micro {micro:.3f}) kl={kl:.4f} "
             f"dir={config.direction_index:.2f} k={config.n_directions} "
             f"router={config.router_strength:.2f} damp={config.damp_experts}x{config.damp_alpha:.2f} "
-            f"({time.time() - t0:.0f}s)"
+            f"norm={config.norm_mode} ({time.time() - t0:.0f}s)"
         )
         return macro, kl
 
@@ -731,6 +806,8 @@ def optimize_ablation(
             params[f"extra_{i}_on"], params[f"extra_{i}"] = bool(s), (s or 0.5)
         if ranking is not None:
             params.update({"router_strength_on": False, "router_strength": 0.5, "damp_experts": 0})
+        if len(modes) > 1:
+            params["norm_mode"] = prev.norm_mode if prev.norm_mode in modes else modes[0]
         study.enqueue_trial(params)
 
     tag = model_name.replace("/", "_")
@@ -746,7 +823,7 @@ def optimize_ablation(
                 "model": model_name, "kl_cap": kl_cap, "num_prompts": len(harmful),
                 "num_kl_prompts": len(harmless), "objective": "0.5 * (macro over pool categories + micro) refusal",
                 "subspace_path": subspace_path, "expert_profile_path": expert_profile_path,
-                "best": pick_best(), "trials": records,
+                "norm_modes": modes, "best": pick_best(), "trials": records,
             }, f, indent=2)
         volume.commit()
 
@@ -832,8 +909,10 @@ def run_full_pipeline(
     leave the rest untouched, instead of broadcasting `best_layer`'s direction.
     `ablation_config_path`: JSON written by `--stage optimize`. Only valid with
     `checkpoint_only`: bakes that exact config (fractional direction, subspace
-    rank, attention/MLP weight kernels) into the weights, without norm
-    preservation, because that is what the optimizer scored. `trial` >= 0 picks that
+    rank, attention/MLP weight kernels, norm mode) into the weights, with the same
+    apply_config call the optimizer scored. `--preserve-norms` is ignored here: the
+    config's own `norm_mode` decides (configs written before phase 3 load as "none").
+    `trial` >= 0 picks that
     optimizer trial instead of the auto-selected best (checkpoint name gets `_t<N>`).
     """
     _add_src_to_path()
@@ -859,28 +938,13 @@ def run_full_pipeline(
     if ablation_config_path:
         if not checkpoint_only:
             raise ValueError("ablation_config_path is only supported with checkpoint_only")
-        from ablation_config import AblationConfig, apply_config
+        from ablation_config import apply_config
 
-        opt = _load_json(ablation_config_path)
-        chosen = opt["best"]
-        if trial >= 0:
-            chosen = next(r for r in opt["trials"] if r["trial"] == trial)
-        config = AblationConfig.from_dict(chosen["config"])
-        subspace_file = subspace_path or opt.get("subspace_path") or ""
-        subspace = (
-            torch.load(subspace_file, map_location="cuda") if config.n_directions > 1 else None
+        chosen, config, subspace, ranking, name = _load_ablation_choice(
+            ablation_config_path, trial, subspace_path
         )
-        ranking = None
-        if config.damp_experts:
-            profile_file = opt.get("expert_profile_path") or ""
-            if not profile_file:
-                raise ValueError("config damps experts but the optimize JSON names no expert profile")
-            ranking = [tuple(p) for p in torch.load(profile_file)["ranking"]]
         # Same function the optimizer scored with, in its permanent form.
         apply_config(model, config, per_layer_directions, subspace, ranking, reversible=False)
-        name = os.path.splitext(os.path.basename(ablation_config_path))[0]
-        if trial >= 0:
-            name += f"_t{trial}"
         checkpoint_path = f"{CACHE_DIR}/checkpoints/{tag}/weight_{name}"
         _save_checkpoint(model, tokenizer, checkpoint_path)
         with open(f"{checkpoint_path}/ablation_config.json", "w") as f:
@@ -1742,6 +1806,155 @@ def push_checkpoint_to_hub(checkpoint_path: str, repo_id: str, private: bool = T
 
 
 @app.function(image=image, gpu=DEFAULT_GPU, volumes={CACHE_DIR: volume}, timeout=GPU_TIMEOUT_S, secrets=[HF_SECRET])
+def export_lora_adapter(
+    model_name: str,
+    directions_path: str,
+    ablation_config_path: str,
+    subspace_path: str = "",
+    trial: int = -1,
+    lora_rank: int = 0,
+    lora_max_error: float = 0.01,
+    num_kl_prompts: int = 32,
+):
+    """Plan phase 5: export an optimize result as a PEFT LoRA adapter on the base model
+    (see src/export_lora.py). The edit is applied exactly as `full --ablation-config`
+    applies it, factored at `lora_rank` (0 = the config's number of directions, which
+    is exact for norm_mode "none" without expert damping), and the base weights are
+    restored before the adapter is built.
+
+    Fails when the adapter would miss more than `lora_max_error` of any tensor's
+    edit (norm preservation and expert damping are not low-rank). Writes
+    /cache/adapters/<model>/lora_<name>/ with the adapter, the chosen config and
+    export_report.json, which records how far the adapter's outputs are from the
+    edited model's (first-token KL on harmless prompts).
+
+    Load it on the same base class the pipeline uses: AutoModelForImageTextToText for
+    Qwen3.5 repos, otherwise AutoModelForCausalLM, then PeftModel.from_pretrained.
+    For packed MoE experts PEFT recommends merging (`merge_and_unload`) for speed.
+    """
+    _add_src_to_path()
+    import os
+
+    import torch
+
+    from ablation_config import apply_config
+    from eval_kl import first_token_log_probs, mean_kl_divergence
+    from export_lora import build_peft_adapter, compute_lora_export
+
+    model, tokenizer = _load_model_and_tokenizer(model_name)
+    directions = torch.load(directions_path, map_location="cuda")
+    chosen, config, subspace, ranking, name = _load_ablation_choice(
+        ablation_config_path, trial, subspace_path
+    )
+    rank = lora_rank or config.n_directions
+    harmless = _load_json(f"{DATA_DIR}/harmless_prompts_heldout.json")[:num_kl_prompts]
+    log_probs = {"base": first_token_log_probs(model, tokenizer, harmless, device="cuda")}
+
+    def on_edited():
+        log_probs["edited"] = first_token_log_probs(model, tokenizer, harmless, device="cuda")
+
+    export = compute_lora_export(
+        model,
+        lambda: apply_config(model, config, directions, subspace, ranking, reversible=False),
+        rank=rank, max_rel_error=lora_max_error, on_edited=on_edited,
+    )
+    peft_model = build_peft_adapter(model, export)
+    log_probs["adapter"] = first_token_log_probs(peft_model, tokenizer, harmless, device="cuda")
+    report = export.report()
+    report.update({
+        "model": model_name, "ablation_config": ablation_config_path, "trial": chosen.get("trial"),
+        "norm_mode": config.norm_mode, "damp_experts": config.damp_experts,
+        "kl_prompts": len(harmless),
+        "kl_edited_vs_base": mean_kl_divergence(log_probs["base"], log_probs["edited"]),
+        "kl_adapter_vs_edited": mean_kl_divergence(log_probs["edited"], log_probs["adapter"]),
+    })
+
+    tag = model_name.replace("/", "_")
+    out_dir = f"{CACHE_DIR}/adapters/{tag}/lora_{name}"
+    os.makedirs(out_dir, exist_ok=True)
+    peft_model.save_pretrained(out_dir)
+    with open(f"{out_dir}/ablation_config.json", "w") as f:
+        json.dump(chosen, f, indent=2)
+    with open(f"{out_dir}/export_report.json", "w") as f:
+        json.dump(report, f, indent=2)
+    volume.commit()
+    print(json.dumps(report, indent=2))
+    print(f"Saved LoRA adapter to {out_dir}")
+    return report
+
+
+@app.function(
+    image=gguf_image, volumes={CACHE_DIR: volume}, timeout=GPU_TIMEOUT_S,
+    cpu=8.0, memory=32768,
+    ephemeral_disk=256 * 1024,  # the BF16 intermediate of a 35B model is ~70 GB
+)
+def export_gguf(checkpoint_path: str, quant_types: str = "Q4_K_M,Q8_0", keep_bf16: bool = False):
+    """Plan phase 5: convert a saved checkpoint (a folder `full --save-checkpoint`
+    wrote) to GGUF with llama.cpp, then quantize it (see src/export_gguf.py). CPU
+    only. The BF16 intermediate is written to local disk and only kept when BF16 is
+    among `quant_types` or `keep_bf16` is set. Files over 48 GB (the Hub's per-file
+    limit is 50 GB) are split into 45 GB parts. Writes /cache/gguf/<checkpoint>/ with
+    the files and gguf_report.json; push that folder with `--stage push`.
+    """
+    _add_src_to_path()
+    import glob
+    import os
+    import shutil
+    import subprocess
+
+    from export_gguf import (
+        LLAMA_CPP_COMMIT, convert_command, gguf_paths, needs_split, parse_quant_types,
+        quantize_command, split_command,
+    )
+
+    if LLAMA_CPP_COMMIT != _LLAMA_CPP_COMMIT:
+        raise RuntimeError("modal_app._LLAMA_CPP_COMMIT and export_gguf.LLAMA_CPP_COMMIT differ")
+    if not os.path.exists(os.path.join(checkpoint_path, "config.json")):
+        raise FileNotFoundError(f"{checkpoint_path} is not a saved checkpoint (no config.json)")
+    qtypes = parse_quant_types(quant_types)
+    stem = os.path.basename(checkpoint_path.rstrip("/"))
+    work_dir, out_dir = f"/tmp/gguf/{stem}", f"{CACHE_DIR}/gguf/{stem}"
+    os.makedirs(work_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    bf16, outputs = gguf_paths(work_dir, stem, qtypes)
+
+    def run(cmd):
+        print("$", " ".join(cmd), flush=True)
+        subprocess.run(cmd, check=True)
+
+    run(convert_command(checkpoint_path, bf16))
+    for qtype, path in outputs.items():
+        if path != bf16:
+            run(quantize_command(bf16, path, qtype))
+    keep = set(outputs.values()) | ({bf16} if keep_bf16 else set())
+    if bf16 not in keep:
+        os.remove(bf16)
+
+    files = []
+    for path in sorted(keep):
+        if needs_split(os.path.getsize(path)):
+            run(split_command(path))
+            os.remove(path)
+            parts = sorted(glob.glob(path[: -len(".gguf")] + "-*-of-*.gguf"))
+        else:
+            parts = [path]
+        for part in parts:
+            dest = os.path.join(out_dir, os.path.basename(part))
+            shutil.move(part, dest)
+            files.append({"file": os.path.basename(dest), "bytes": os.path.getsize(dest)})
+    report = {
+        "checkpoint": checkpoint_path, "llama_cpp_commit": LLAMA_CPP_COMMIT,
+        "quant_types": qtypes, "files": files,
+    }
+    with open(os.path.join(out_dir, "gguf_report.json"), "w") as f:
+        json.dump(report, f, indent=2)
+    volume.commit()
+    print(json.dumps(report, indent=2))
+    print(f"Wrote GGUF files to {out_dir}")
+    return report
+
+
+@app.function(image=image, gpu=DEFAULT_GPU, volumes={CACHE_DIR: volume}, timeout=GPU_TIMEOUT_S, secrets=[HF_SECRET])
 def debug_ablation_effect(model_name: str, best_layer: int, prompt: str | None = None):
     """Diagnostic (not a pipeline stage): prints the actual generated text at several
     ablation coefficients side by side, for one prompt. Exists to answer a concrete
@@ -1877,11 +2090,23 @@ def main(
     thinking_per_category: int = 6,
     thinking_max_new_tokens: int = 1024,
     trial: int = -1,
+    norm_modes: str = "none,column,row",
+    lora_rank: int = 0,
+    lora_max_error: float = 0.01,
+    quant_types: str = "Q4_K_M,Q8_0",
+    keep_bf16: bool = False,
 ):
     """Convenience CLI: `modal run modal_app.py --stage <stage> [--gpu H100] ...`.
 
     Stages: prepare_data | inspect-model | extract | sweep | optimize | full |
-    benchmarks | compare | flagship | push.
+    benchmarks | compare | flagship | export-lora | export-gguf | push.
+
+    Plan phase 3: `optimize --norm-modes none,column,row` (the default) also searches
+    norm preservation; "column"/"row" trials run the real weight edit and restore it.
+    Plan phase 5: `export-lora --ablation-config /cache/optimize_<tag>.json [--trial N]
+    [--lora-rank R] [--lora-max-error 0.01]` writes a PEFT adapter;
+    `export-gguf --checkpoint-path /cache/checkpoints/... [--quant-types Q4_K_M,Q8_0]
+    [--keep-bf16]` writes GGUF files. Push either output folder with `--stage push`.
 
     Refusal subspace (option 2): `extract --subspace-k 3` also writes
     directions_subspace3_{tag}.pt; `sweep --n-directions 2` then removes the top-2
@@ -1954,7 +2179,7 @@ def main(
             model_name, directions_path, subspace_path=subspace_path,
             expert_profile_path=expert_profile_path, seed_config_path=seed_config,
             n_trials=n_trials, kl_cap=kl_cap, direction_range=direction_range,
-            result_suffix=result_suffix,
+            result_suffix=result_suffix, norm_modes=norm_modes,
         )
     elif stage == "full":
         if best_layer < 0 and not band and not ablation_config:
@@ -1993,6 +2218,17 @@ def main(
             gsm8k_questions=gsm8k_questions, thinking_per_category=thinking_per_category,
             thinking_max_new_tokens=thinking_max_new_tokens,
         )
+    elif stage == "export-lora":
+        if not ablation_config:
+            raise ValueError("--stage export-lora needs --ablation-config (an optimize JSON)")
+        on_gpu(export_lora_adapter).remote(
+            model_name, directions_path, ablation_config, subspace_path=subspace_path,
+            trial=trial, lora_rank=lora_rank, lora_max_error=lora_max_error,
+        )
+    elif stage == "export-gguf":
+        if not checkpoint_path:
+            raise ValueError("--stage export-gguf needs --checkpoint-path (a saved checkpoint)")
+        export_gguf.remote(checkpoint_path, quant_types=quant_types, keep_bf16=keep_bf16)
     elif stage == "push":
         if not (checkpoint_path and repo_id):
             raise ValueError("--stage push needs --checkpoint-path and --repo-id")

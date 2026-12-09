@@ -8,3 +8,4 @@ datasets>=2.20.0
 numpy>=1.26.0
 pytest>=8.0.0
 optuna>=3.6
+peft>=0.18  # LoRA export (target_parameters for packed MoE experts)
