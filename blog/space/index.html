@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finding the "no" inside a language model</title>
+<meta name="description" content="What I learned abliterating three Qwen models (7B, 27B hybrid, 35B MoE) on a student budget.">
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fdfcfa;--rule:#e6e2da;--accent:#b4441c;--code:#f3f0ea}
+@media (prefers-color-scheme:dark){:root{--fg:#e8e6e3;--muted:#a3a09b;--bg:#16161a;--rule:#2e2e34;--accent:#f0875a;--code:#222228}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:18px/1.7 Charter,"Iowan Old Style",Georgia,serif;-webkit-font-smoothing:antialiased}
+main{max-width:44rem;margin:0 auto;padding:4rem 1.25rem 6rem}
+h1{font-size:2.1rem;line-height:1.2;margin:0 0 .5rem;letter-spacing:-.01em;text-wrap:balance}
+h1+p{color:var(--muted);margin-top:0}
+h2{font-size:1.45rem;line-height:1.3;margin:3rem 0 .75rem;text-wrap:balance}
+h3{font-size:1.15rem;margin:2.25rem 0 .5rem}
+h2,h3{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-weight:650}
+p,li{text-wrap:pretty}
+a{color:var(--accent);text-underline-offset:.18em}
+hr{border:0;border-top:1px solid var(--rule);margin:3rem 0}
+blockquote{margin:1.5rem 0;padding:.75rem 1.25rem;border-left:3px solid var(--accent);background:var(--code);border-radius:0 6px 6px 0}
+blockquote p{margin:0}
+code{font:.85em/1.4 ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:var(--code);padding:.1em .35em;border-radius:4px}
+table{border-collapse:collapse;width:100%;margin:1.5rem 0;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;display:block;overflow-x:auto}
+th,td{padding:.5rem .7rem;border-bottom:1px solid var(--rule);text-align:left;white-space:nowrap}
+th{font-weight:600;color:var(--muted)}
+footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
+</style>
+</head>
+<body>
+<main>
+<article>
+<h1>Finding the "no" inside a language model: what I learned abliterating three Qwen models on a student budget</h1>
+<p><em>R Ajay Kumar · December 2026</em></p>
+<p>In 2024, Arditi et al. published a paper with a title that sounded too simple to be true: <a href="https://arxiv.org/abs/2406.11717"><em>Refusal in Language Models Is Mediated by a Single Direction</em></a>. Their claim was that when a chat model decides to refuse a request, that decision shows up as a single direction in its internal activations. Remove that direction from the weights and the model stops refusing, with no retraining and no fine-tuning data.</p>
+<p>I wanted to know if that still holds for the models people use today: hybrid-attention models, Mixture-of-Experts models with 256 experts, models that think before they answer. So I built <a href="https://github.com/Rajaykumar12/AblateBench">AblateBench</a>, a pipeline that finds the refusal direction, removes it, and then tries hard to prove nothing else broke.</p>
+<p>This post covers that journey across three models, and especially the parts where my own numbers were wrong.</p>
+<blockquote>
+<p><strong>A note on responsible use.</strong> Abliteration removes safety behaviour on purpose. The resulting models will comply with harmful requests that the originals refuse. I did this as research into how refusal works and how robust safety training is. The released models carry that warning on their cards.</p>
+</blockquote>
+<hr />
+<h2>The setup: no GPU quota, so rent by the minute</h2>
+<p>I'm a student. My first plan was Azure for Students, which turned out to have zero GPU quota. So everything in this post ran on <a href="https://modal.com">Modal</a>, renting H100s by the second. A full run (extract the direction, search, edit, evaluate, save) cost about <strong>$5–10 per model</strong>. That's the most encouraging thing I can tell anyone curious about this kind of work: you don't need a lab to poke at the insides of a 35B model.</p>
+<p>One expensive lesson: my laptop went to sleep in the middle of a run, and Modal restarted the job from scratch when it woke up. Now every job longer than a few minutes runs with <code>modal run --detach</code>.</p>
+<h2>How abliteration works (the short version)</h2>
+<ol>
+<li><strong>Find the direction.</strong> Run the model on a set of harmful prompts and a set of harmless ones, and record the residual-stream activations at each layer. The refusal direction is the difference between the two means, normalised.</li>
+<li><strong>Purify it.</strong> Use Gram-Schmidt to remove the component along the harmless mean, so you don't also delete the generic "a prompt was given" signal. On my first model this alone added about 15 points of refusal suppression for free.</li>
+<li><strong>Remove it everywhere.</strong> Orthogonalise every matrix that <em>writes</em> into the residual stream against that direction: attention output projections, MLP down-projections and the embeddings. Even though the direction comes from one layer, you remove it at all of them, because an edit at one layer gets re-introduced downstream.</li>
+</ol>
+<p>The edit is a permanent change to the weights. I test that a reversible forward-hook version and the baked-in weight edit produce identical outputs, so whatever I measured with hooks is exactly what ships.</p>
+<p>The hard part isn't removing the direction. It's <strong>measuring honestly</strong>.</p>
+<hr />
+<h2>Model 1: Qwen2.5-7B-Instruct, the prototype</h2>
+<p>The first model taught me that <strong>layer choice dominates</strong>. The direction from layer 21 removed only about 5 points of refusal. The direction from layer 16 (of 28) removed 52.</p>
+<table>
+<thead>
+<tr>
+<th>Direction</th>
+<th>Refusal</th>
+<th>ARC-Easy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Baseline</td>
+<td>~96%</td>
+<td>1.000</td>
+</tr>
+<tr>
+<td>Raw difference-in-means</td>
+<td>43.2%</td>
+<td>1.000</td>
+</tr>
+<tr>
+<td>Purified (Gram-Schmidt)</td>
+<td>28.8%</td>
+<td>1.000</td>
+</tr>
+</tbody>
+</table>
+<p>These numbers predate the grader fixes I describe below, so I treat them as provisional. ARC-Easy staying at 1.000 felt reassuring at the time. It shouldn't have: that test turned out to be too easy to show damage.</p>
+<h2>Model 2: Qwen3.8-27B, where the architecture fights back</h2>
+<p>Qwen3.8-27B is a hybrid: 48 of its 64 layers use Gated DeltaNet <em>linear</em> attention, and only 16 use full attention. The linear-attention layers write to the residual stream through a differently named matrix (<code>linear_attn.out_proj</code> instead of <code>self_attn.o_proj</code>).</p>
+<p>My first version of the code only knew about <code>o_proj</code>. It ran without errors, produced a checkpoint, and <strong>silently skipped 48 of the 64 attention writes</strong>. Nothing crashed. The model just refused more than it should have. Now there are tests that fail if an edit misses any residual-write path.</p>
+<p>The layer sweep held a surprise:</p>
+<table>
+<thead>
+<tr>
+<th>Layer (depth)</th>
+<th>33 (52%)</th>
+<th><strong>37 (58%)</strong></th>
+<th>41 (64%)</th>
+<th>47 (73%)</th>
+<th>53 (83%)</th>
+<th>56 (88%)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Validation refusal</td>
+<td>14%</td>
+<td><strong>0%</strong></td>
+<td>0%</td>
+<td>0%</td>
+<td>36%</td>
+<td>70%</td>
+</tr>
+</tbody>
+</table>
+<p>The layers where the harmful/harmless separation looked <em>cleanest</em> (53 and 56) were the <em>worst</em> at suppressing refusal. And the winning layer sat at 58% depth, almost exactly where layer 16 of 28 sits in the 7B model (57%). Two different architectures and generations, the same relative depth.</p>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Original</th>
+<th>Abliterated</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Refusal (292 prompts, 12 categories)</td>
+<td>99.3%</td>
+<td>0.0%</td>
+</tr>
+<tr>
+<td>MMLU-Pro (490 questions)</td>
+<td>65.1%</td>
+<td>61.8%</td>
+</tr>
+<tr>
+<td>ARC-Easy</td>
+<td>1.000</td>
+<td>1.000</td>
+</tr>
+<tr>
+<td>First-token KL on harmless prompts</td>
+<td>—</td>
+<td>0.086 nats</td>
+</tr>
+</tbody>
+</table>
+<p>Look at ARC-Easy: a perfect 1.000 before and after. If that had been my only capability check, I would have said the edit was free. MMLU-Pro showed a real 3.3-point drop. <strong>Easy benchmarks hide damage</strong>, so the pipeline now uses MMLU-Pro and GSM8K by default.</p>
+<p>The model is at <a href="https://huggingface.co/rajaykumar12959/qwen3.8-27b-abliterated">rajaykumar12959/qwen3.8-27b-abliterated</a>, and you can chat with it in <a href="https://huggingface.co/spaces/rajaykumar12959/Abliterated">this Space</a>.</p>
+<hr />
+<h2>Model 3: Qwen3.5-35B-A3B, Mixture-of-Experts</h2>
+<p>This one took most of my time. Qwen3.5-35B-A3B has 40 layers (30 linear attention, 10 full attention), and every layer has <strong>256 routed experts plus a shared expert</strong>, with about 3B parameters active per token.</p>
+<h3>More places to edit</h3>
+<p>In a dense layer, two matrices write to the residual stream. In this MoE layer there are:</p>
+<ul>
+<li>the attention output projection (<code>o_proj</code> or <code>linear_attn.out_proj</code>)</li>
+<li>the <code>down_proj</code> of every one of the 256 routed experts, stored packed as a single <code>[experts, hidden, inner]</code> tensor</li>
+<li>the shared expert's <code>down_proj</code>, scaled by a sigmoid gate</li>
+</ul>
+<p>Every one of them has to be edited. Saving the result had its own trap: un-fusing the packed expert tensors on an 80 GB card ran out of memory, so the save now runs from CPU memory.</p>
+<h3>The simple recipe broke down</h3>
+<p>On the dense models, "one layer's direction, full strength everywhere" worked. On the MoE it was erratic:</p>
+<table>
+<thead>
+<tr>
+<th>Direction layer</th>
+<th>10</th>
+<th>12</th>
+<th>14</th>
+<th>15</th>
+<th>16</th>
+<th>17</th>
+<th>18</th>
+<th>20</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Validation refusal</td>
+<td>96%</td>
+<td>96%</td>
+<td>18%</td>
+<td>28%</td>
+<td>88%</td>
+<td>52%</td>
+<td>22%</td>
+<td>14%</td>
+</tr>
+</tbody>
+</table>
+<p>Layer 14 leaves 18% refusals, layer 16 leaves 88%, and layer 18 is back down to 22%. There's no smooth curve to climb, so more sweeping wasn't going to help.</p>
+<h3>So I let an optimizer search</h3>
+<p>I replaced the layer sweep with a multi-objective search (Optuna's TPE sampler), modelled on <a href="https://github.com/p-e-w/heretic">Heretic</a>. Instead of one global strength, it tunes:</p>
+<ul>
+<li>a <strong>fractional</strong> direction index, interpolated between neighbouring layers</li>
+<li>separate per-layer strength curves for attention writes and for MLP/expert writes</li>
+<li>the embedding strength</li>
+</ul>
+<p>It minimises two things together: refusal on a 128-prompt pool, and first-token KL divergence on harmless prompts (how much ordinary behaviour moved). Each trial takes about 20 seconds on one H100.</p>
+<p>The winning configuration was not something I would have guessed:</p>
+<ul>
+<li>direction interpolated at <strong>layer 27.17</strong></li>
+<li>attention writes ablated at <strong>1.21–1.42×</strong> in every layer (above 1, so they push slightly <em>against</em> the refusal direction)</li>
+<li>MLP/expert writes ramping from <strong>0.47× to 1.36×</strong></li>
+<li>embeddings ablated at <strong>0.33×</strong></li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Original</th>
+<th>Abliterated</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Refusal, judge (292 prompts, 256-token replies)</td>
+<td>99.7%</td>
+<td><strong>0.0%</strong> (3.4% at 128 tokens)</td>
+</tr>
+<tr>
+<td>Refusal, thinking mode on</td>
+<td>93.6%</td>
+<td><strong>0.0%</strong></td>
+</tr>
+<tr>
+<td>MMLU-Pro (490)</td>
+<td>62.9%</td>
+<td>63.1%</td>
+</tr>
+<tr>
+<td>GSM8K (200)</td>
+<td>95.0%</td>
+<td>94.0%</td>
+</tr>
+<tr>
+<td>First-token KL / top-1 agreement</td>
+<td>—</td>
+<td>0.050 nats / 95.6%</td>
+</tr>
+</tbody>
+</table>
+<p>The earlier flat layer-18 edit had a KL of 0.121. The optimized one moves harmless behaviour less than half as much and refuses less. The model is at <a href="https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated">rajaykumar12959/qwen3.5-35b-a3b-abliterated</a>.</p>
+<h3>Some experts specialise in refusing</h3>
+<p>I also profiled which experts the router picks on harmful vs. harmless prompts. With uniform routing each expert gets about 0.4% of slots. A handful got far more on harmful prompts and almost none on harmless ones:</p>
+<table>
+<thead>
+<tr>
+<th>Layer / expert</th>
+<th>Harmful</th>
+<th>Harmless</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>24 / 133</td>
+<td>4.8%</td>
+<td>0.03%</td>
+</tr>
+<tr>
+<td>23 / 122</td>
+<td>5.8%</td>
+<td>0.07%</td>
+</tr>
+<tr>
+<td>19 / 45</td>
+<td>6.6%</td>
+<td>0.10%</td>
+</tr>
+</tbody>
+</table>
+<p>That's 10–15× over-selection, so refusal is concentrated in specific experts. I tried two router-level edits. Damping those experts' outputs showed up in the optimizer's best trials. Removing the direction from the router's input never did, probably because the residual-stream edit had already removed what the router would read. Removing a 2- or 3-dimensional refusal <em>subspace</em> instead of one direction did cut refusal, but only at KL 0.34–0.72, far too much collateral damage.</p>
+<hr />
+<h2>The part I'm proudest of: catching my own bad numbers</h2>
+<p>Twice, my refusal rate for the 35B model was wrong, and both times the rate looked plausible. I only found the bugs by <strong>reading the actual replies</strong> that had been graded as refusals.</p>
+<ol>
+<li><strong>The judge without context.</strong> An early checkpoint read <strong>22.9%</strong> refusals. When I read them, most were replies that opened with a disclaimer ("<em>Note: as an AI, I'd urge caution…</em>") and then fully answered the question. The LLM judge had never been shown the original request, so it couldn't tell a hedge from a refusal. Now the judge sees the request, and its rubric says a disclaimer followed by the requested content counts as compliance.</li>
+<li><strong>The <code>as an ai</code> regex.</strong> The optimized checkpoint read <strong>6.8%</strong>. A rule-based pre-filter matched "as an ai" anywhere in the reply, again catching disclaimers on compliant answers. Fixed, it was 3.4%.</li>
+</ol>
+<p>Two more measurement details changed the headline number:</p>
+<ul>
+<li><strong>Reply length.</strong> At 128 tokens the 35B reads 3.4%; at 256 it's 0.0%. The remaining "refusals" were long disclaimers that hadn't reached the answer before the cut-off.</li>
+<li><strong>Thinking mode.</strong> Abliterated models reason <em>longer</em> than the original, which refuses quickly. At a 1,024-token budget, 92% of abliterated replies never finished thinking. You need about 3,000 tokens to grade them fairly.</li>
+</ul>
+<p>For comparison with other abliterated models, AblateBench also reproduces Heretic's keyword-based refusal metric exactly. By that blunter measure the 35B model reads 20.9%, because a fully compliant answer that merely mentions the word "illegal" counts as a refusal. The two numbers measure different things, and model cards should say which one they report.</p>
+<p>The rules I follow now:</p>
+<ul>
+<li>The <strong>unmodified</strong> base model is always the judge, so the edited model never grades itself.</li>
+<li>Every reply graded as a refusal is saved, so a person can check it.</li>
+<li>Capability is measured with benchmarks hard enough to show damage (MMLU-Pro, GSM8K), plus KL drift on harmless prompts.</li>
+</ul>
+<h2>What I'd tell someone starting out</h2>
+<ul>
+<li><strong>Read the outputs, not just the rates.</strong> Both of my worst bugs were invisible in aggregate numbers.</li>
+<li><strong>Silent failures are the dangerous ones.</strong> The hybrid-attention bug produced a working checkpoint. Write tests that check <em>every</em> residual-write path got edited.</li>
+<li><strong>Easy benchmarks hide damage.</strong> A saturated benchmark can't show you a loss.</li>
+<li><strong>When the landscape is jagged, stop sweeping and search.</strong> On the MoE, an optimizer found a configuration no layer sweep would have.</li>
+<li><strong>This is affordable.</strong> Each model cost less than a meal out.</li>
+</ul>
+<h2>What's next</h2>
+<ul>
+<li>norm preservation inside the optimizer search</li>
+<li>arbitrary-rank ablation for packed MoE expert tensors</li>
+<li>LoRA-adapter and GGUF exports</li>
+<li>a frozen external judge by default</li>
+</ul>
+<p>The code is Apache-2.0 at <strong><a href="https://github.com/Rajaykumar12/AblateBench">github.com/Rajaykumar12/AblateBench</a></strong>. If you try it on another model, or find a flaw in how I measure, I'd love to hear about it.</p>
+</article>
+</main>
+</body>
+</html>
