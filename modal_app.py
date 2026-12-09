@@ -57,8 +57,9 @@ image = (
     .add_local_dir("data", remote_path="/root/data")
 )
 
-# --stage export-gguf: llama.cpp's converter pins its own transformers 4.x, so it gets
-# a separate CPU image with llama.cpp built at the commit pinned in src/export_gguf.py.
+# --stage export-gguf: llama.cpp's converter pins transformers 4.x in its requirements,
+# which lacks Qwen3_5Tokenizer / qwen3_5_moe_text, so it gets a separate CPU image
+# built at the commit pinned in src/export_gguf.py with transformers>=5.19.0 layered on top.
 _LLAMA_CPP_COMMIT = "279ba5e94eafd82b0ef120dcfae8ba09af4ddc12"  # = export_gguf.LLAMA_CPP_COMMIT
 gguf_image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -73,6 +74,7 @@ gguf_image = (
         "pip install -r /llama.cpp/requirements/requirements-convert_hf_to_gguf.txt",
         "pip install /llama.cpp/gguf-py",
     )
+    .pip_install("transformers>=5.19.0")
     .add_local_dir("src", remote_path="/root/src")
 )
 
@@ -1886,7 +1888,8 @@ def export_lora_adapter(
 @app.function(
     image=gguf_image, volumes={CACHE_DIR: volume}, timeout=GPU_TIMEOUT_S,
     cpu=8.0, memory=32768,
-    ephemeral_disk=256 * 1024,  # the BF16 intermediate of a 35B model is ~70 GB
+    # Modal's minimum ephemeral disk is 512 GiB; the BF16 intermediate of a 35B is ~70 GB.
+    ephemeral_disk=512 * 1024,
 )
 def export_gguf(checkpoint_path: str, quant_types: str = "Q4_K_M,Q8_0", keep_bf16: bool = False):
     """Plan phase 5: convert a saved checkpoint (a folder `full --save-checkpoint`
