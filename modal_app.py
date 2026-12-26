@@ -1914,18 +1914,23 @@ def export_lora_adapter(
 
 
 @app.function(
-    image=gguf_image, volumes={CACHE_DIR: volume}, timeout=GPU_TIMEOUT_S,
+    image=gguf_image, volumes={CACHE_DIR: volume}, timeout=GPU_TIMEOUT_S, secrets=[HF_SECRET],
     cpu=8.0, memory=32768,
     # Modal's minimum ephemeral disk is 512 GiB; the BF16 intermediate of a 35B is ~70 GB.
     ephemeral_disk=512 * 1024,
 )
-def export_gguf(checkpoint_path: str, quant_types: str = "Q4_K_M,Q8_0", keep_bf16: bool = False):
+def export_gguf(
+    checkpoint_path: str, quant_types: str = "Q4_K_M,Q8_0", keep_bf16: bool = False,
+    repo_id: str = "", private: bool = True,
+):
     """Plan phase 5: convert a saved checkpoint (a folder `full --save-checkpoint`
     wrote) to GGUF with llama.cpp, then quantize it (see src/export_gguf.py). CPU
     only. The BF16 intermediate is written to local disk and only kept when BF16 is
     among `quant_types` or `keep_bf16` is set. Files over 48 GB (the Hub's per-file
     limit is 50 GB) are split into 45 GB parts. Writes /cache/gguf/<checkpoint>/ with
-    the files and gguf_report.json; push that folder with `--stage push`.
+    the files and gguf_report.json; push that folder with `--stage push`, or pass
+    `repo_id` to name the files after that repo and upload them from this container
+    (so a detached run finishes without the local machine).
     """
     _add_src_to_path()
     import glob
@@ -1934,8 +1939,8 @@ def export_gguf(checkpoint_path: str, quant_types: str = "Q4_K_M,Q8_0", keep_bf1
     import subprocess
 
     from export_gguf import (
-        LLAMA_CPP_COMMIT, convert_command, gguf_paths, needs_split, parse_quant_types,
-        quantize_command, split_command,
+        LLAMA_CPP_COMMIT, convert_command, gguf_paths, needs_split, output_stem,
+        parse_quant_types, quantize_command, split_command,
     )
 
     if LLAMA_CPP_COMMIT != _LLAMA_CPP_COMMIT:
@@ -1943,7 +1948,7 @@ def export_gguf(checkpoint_path: str, quant_types: str = "Q4_K_M,Q8_0", keep_bf1
     if not os.path.exists(os.path.join(checkpoint_path, "config.json")):
         raise FileNotFoundError(f"{checkpoint_path} is not a saved checkpoint (no config.json)")
     qtypes = parse_quant_types(quant_types)
-    stem = os.path.basename(checkpoint_path.rstrip("/"))
+    stem = output_stem(checkpoint_path, repo_id)
     work_dir, out_dir = f"/tmp/gguf/{stem}", f"{CACHE_DIR}/gguf/{stem}"
     os.makedirs(work_dir, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
@@ -1982,6 +1987,8 @@ def export_gguf(checkpoint_path: str, quant_types: str = "Q4_K_M,Q8_0", keep_bf1
     volume.commit()
     print(json.dumps(report, indent=2))
     print(f"Wrote GGUF files to {out_dir}")
+    if repo_id:
+        push_checkpoint_to_hub.local(out_dir, repo_id, private=private)
     return report
 
 
@@ -2295,7 +2302,8 @@ def main(
     Plan phase 5: `export-lora --ablation-config /cache/optimize_<tag>.json [--trial N]
     [--lora-rank R] [--lora-max-error 0.01]` writes a PEFT adapter;
     `export-gguf --checkpoint-path /cache/checkpoints/... [--quant-types Q4_K_M,Q8_0]
-    [--keep-bf16]` writes GGUF files. Push either output folder with `--stage push`.
+    [--keep-bf16] [--repo-id <user>/<name>-gguf]` writes GGUF files, and uploads them
+    when --repo-id is given. Otherwise push either output folder with `--stage push`.
 
     Refusal subspace (option 2): `extract --subspace-k 3` also writes
     directions_subspace3_{tag}.pt; `sweep --n-directions 2` then removes the top-2
@@ -2417,7 +2425,10 @@ def main(
     elif stage == "export-gguf":
         if not checkpoint_path:
             raise ValueError("--stage export-gguf needs --checkpoint-path (a saved checkpoint)")
-        export_gguf.remote(checkpoint_path, quant_types=quant_types, keep_bf16=keep_bf16)
+        export_gguf.remote(
+            checkpoint_path, quant_types=quant_types, keep_bf16=keep_bf16,
+            repo_id=repo_id, private=private,
+        )
     elif stage == "eval-gguf":
         if not checkpoint_path:
             raise ValueError("--stage eval-gguf needs --checkpoint-path (a folder of GGUF files)")

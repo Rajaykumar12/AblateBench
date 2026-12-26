@@ -6,6 +6,7 @@ from export_gguf import (
     convert_command,
     gguf_paths,
     needs_split,
+    output_stem,
     parse_quant_types,
     quantize_command,
     split_command,
@@ -24,6 +25,12 @@ def test_paths_reuse_the_converted_file_for_bf16():
     bf16, outputs = gguf_paths("/out", "model", ["Q4_K_M", "BF16"])
     assert bf16 == "/out/model-BF16.gguf"
     assert outputs == {"Q4_K_M": "/out/model-Q4_K_M.gguf", "BF16": bf16}
+
+
+def test_output_stem_separates_models_that_share_a_checkpoint_folder_name():
+    ckpt = "/cache/checkpoints/Qwen_Qwen3.8-27B/weight_coeff1.0/"
+    assert output_stem(ckpt) == "weight_coeff1.0"
+    assert output_stem(ckpt, "me/qwen3.8-27b-abliterated-gguf") == "qwen3.8-27b-abliterated"
 
 
 def test_commands():
