@@ -320,7 +320,7 @@ Norm preservation and expert damping (the 35B v2 config) are not low-rank. The e
 
 Load an adapter on the class the export used, `AutoModelForCausalLM` (the text-only model for Qwen3.5 repos). On `AutoModelForImageTextToText` the decoder sits under `model.language_model`, and PEFT matches `target_parameters` by dotted suffix, so the expert targets would not be found. Adapters are saved with `save_embedding_layers=False`: PEFT's default stores a full copy of the unchanged base embedding whenever the embedding is a LoRA target.
 
-**GGUF (`export-gguf`).** Runs on CPU in its own image with `transformers>=5.19.0` layered on top of llama.cpp's requirements (its requirements pin transformers 4.x, which lacks `Qwen3_5Tokenizer` / `qwen3_5_moe_text`). llama.cpp is built at the commit pinned in `src/export_gguf.py`; its converter registers `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`. The stage writes a BF16 GGUF with `convert_hf_to_gguf.py`, makes each `--quant-types` entry with `llama-quantize`, splits any file over 48 GB into 45 GB parts with `llama-gguf-split` (the Hub rejects files over 50 GB), and writes `/cache/gguf/<checkpoint>/` with `gguf_report.json`. Push it with `--stage push`.
+**GGUF (`export-gguf`).** Runs on CPU in its own image with `transformers>=5.19.0` layered on top of llama.cpp's requirements (its requirements pin transformers 4.x, which lacks `Qwen3_5Tokenizer` / `qwen3_5_moe_text`). llama.cpp is built at the commit pinned in `src/export_gguf.py`; its converter registers `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`. The stage writes a BF16 GGUF with `convert_hf_to_gguf.py`, makes each `--quant-types` entry with `llama-quantize`, splits any file over 48 GB into 45 GB parts with `llama-gguf-split` (the Hub rejects files over 50 GB), and writes `/cache/gguf/<checkpoint>/` with `gguf_report.json`. Push it with `--stage push`, or pass `--repo-id <user>/<name>-gguf` to name the files after that repo and upload them from the same container. A new repo is created private unless `--no-private`; an existing repo keeps its visibility, so uploading to a public one publishes the files immediately. The whole output folder is uploaded, including files left by earlier runs under the same name.
 
 ```bash
 modal run modal_app.py --stage export-lora --model-name Qwen/Qwen3.5-35B-A3B \
@@ -350,7 +350,7 @@ Both stages have run on the 35B v1 (trial 33). The rank-1 adapter's worst excess
 ## Testing
 
 ```bash
-python3.11 -m pytest tests/ -q          # 149 tests, CPU only, no GPU / network / HF access
+python3.11 -m pytest tests/ -q          # 150 tests, CPU only, no GPU / network / HF access
 python3.11 -m py_compile modal_app.py
 ```
 

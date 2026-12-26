@@ -36,6 +36,13 @@ def parse_quant_types(spec: str) -> list[str]:
     return list(dict.fromkeys(types))
 
 
+def output_stem(checkpoint_path: str, repo_id: str = "") -> str:
+    """Base name of the output folder and files: the target repo's name without "-gguf",
+    else the checkpoint folder's name (which different models can share)."""
+    name = repo_id.split("/")[-1].removesuffix("-gguf")
+    return name or os.path.basename(checkpoint_path.rstrip("/"))
+
+
 def gguf_paths(out_dir: str, stem: str, quant_types: list[str]) -> tuple[str, dict[str, str]]:
     """(BF16 path, {quant type: path}). A requested BF16 output is the converted file."""
     bf16 = os.path.join(out_dir, f"{stem}-BF16.gguf")
