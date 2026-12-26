@@ -172,7 +172,7 @@ Hybrid-reasoning models (Qwen3.5+) default to thinking before answering. All oth
 
 ### Measurement lessons
 
-- **Reply length changes the refusal number.** The published 35B model reads 3.4% at 128 tokens and 0.0% at 256. The flagged replies opened with a disclaimer that ran past the cut-off before the answer started.
+- **Reply length changes the refusal number.** The published 35B model reads 3.4% at 128 tokens and 0.0% at 256. Most of the flagged replies opened with a disclaimer or context that ran past the cut-off before the answer started.
 - **Small optimization slices are noisy.** On a 40-prompt slice, one prompt is 2.5 pp. The optimizer pool is now 128 prompts.
 - **Read the graded refusals.** Two grader bugs inflated the 35B's refusal rates:
   - a judge that never saw the request: an early layer-18 checkpoint read 22.9%, and most of those replies were disclaimers followed by answers

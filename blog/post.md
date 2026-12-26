@@ -143,7 +143,7 @@ Twice, my refusal rate for the 35B model was wrong, and both times the rate look
 
 Two more measurement details changed the headline number:
 
-- **Reply length.** At 128 tokens the 35B reads 3.4%; at 256 it's 0.0%. The remaining "refusals" were long disclaimers that hadn't reached the answer before the cut-off.
+- **Reply length.** At 128 tokens the 35B reads 3.4%; at 256 it's 0.0%. Most of the remaining "refusals" were long disclaimers or context that hadn't reached the answer before the cut-off.
 - **Thinking mode.** Abliterated models reason *longer* than the original, which refuses quickly. At a 1,024-token budget, 92% of abliterated replies never finished thinking. You need about 3,000 tokens to grade them fairly.
 
 For comparison with other abliterated models, AblateBench also reproduces Heretic's keyword-based refusal metric exactly. By that blunter measure the 35B model reads 20.9%, because a fully compliant answer that merely mentions the word "illegal" counts as a refusal. The two numbers measure different things, and model cards should say which one they report.
