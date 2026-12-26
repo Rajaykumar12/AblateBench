@@ -32,7 +32,7 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 <main>
 <article>
 <h1>Finding the "no" inside a language model: what I learned abliterating three Qwen models on a student budget</h1>
-<p><em>R Ajay Kumar · December 2026</em></p>
+<p><em>R Ajay Kumar · December 2026 · updated 26 December with v2 and the GGUF release</em></p>
 <p>In 2024, Arditi et al. published a paper with a title that sounded too simple to be true: <a href="https://arxiv.org/abs/2406.11717"><em>Refusal in Language Models Is Mediated by a Single Direction</em></a>. Their claim was that when a chat model decides to refuse a request, that decision shows up as a single direction in its internal activations. Remove that direction from the weights and the model stops refusing, with no retraining and no fine-tuning data.</p>
 <p>I wanted to know if that still holds for the models people use today: hybrid-attention models, Mixture-of-Experts models with 256 experts, models that think before they answer. So I built <a href="https://github.com/Rajaykumar12/AblateBench">AblateBench</a>, a pipeline that finds the refusal direction, removes it, and then tries hard to prove nothing else broke.</p>
 <p>This post covers that journey across three models, and especially the parts where my own numbers were wrong.</p>
@@ -41,7 +41,7 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 </blockquote>
 <hr />
 <h2>The setup: no GPU quota, so rent by the minute</h2>
-<p>I'm a student. My first plan was Azure for Students, which turned out to have zero GPU quota. So everything in this post ran on <a href="https://modal.com">Modal</a>, renting H100s by the second. A full run (extract the direction, search, edit, evaluate, save) cost about <strong>$5–10 per model</strong>. That's the most encouraging thing I can tell anyone curious about this kind of work: you don't need a lab to poke at the insides of a 35B model.</p>
+<p>I'm a student. My first plan was Azure for Students, which turned out to have zero GPU quota. So everything in this post ran on <a href="https://modal.com">Modal</a>, renting H100s by the second. A full run (extract the direction, search, edit, evaluate, save) cost about <strong>$5–10 per model</strong>. The second round on the 35B, with a longer search and more evaluation, cost about $22. That's the most encouraging thing I can tell anyone curious about this kind of work: you don't need a lab to poke at the insides of a 35B model.</p>
 <p>One expensive lesson: my laptop went to sleep in the middle of a run, and Modal restarted the job from scratch when it woke up. Now every job longer than a few minutes runs with <code>modal run --detach</code>.</p>
 <h2>How abliteration works (the short version)</h2>
 <ol>
@@ -192,7 +192,7 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 <li>separate per-layer strength curves for attention writes and for MLP/expert writes</li>
 <li>the embedding strength</li>
 </ul>
-<p>It minimises two things together: refusal on a 128-prompt pool, and first-token KL divergence on harmless prompts (how much ordinary behaviour moved). Each trial takes about 20 seconds on one H100.</p>
+<p>It minimises two things together: refusal on a small pool of held-out harmful prompts (40 for this first search), and first-token KL divergence on harmless prompts (how much ordinary behaviour moved). Each trial takes about 20 seconds on one H100.</p>
 <p>The winning configuration was not something I would have guessed:</p>
 <ul>
 <li>direction interpolated at <strong>layer 27.17</strong></li>
@@ -265,7 +265,102 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 </tr>
 </tbody>
 </table>
-<p>That's 10–15× over-selection, so refusal is concentrated in specific experts. I tried two router-level edits. Damping those experts' outputs showed up in the optimizer's best trials. Removing the direction from the router's input never did, probably because the residual-stream edit had already removed what the router would read. Removing a 2- or 3-dimensional refusal <em>subspace</em> instead of one direction did cut refusal, but only at KL 0.34–0.72, far too much collateral damage.</p>
+<p>That's about 12–17× the uniform share on harmful prompts, so refusal is concentrated in specific experts. That gave me something new to search over.</p>
+<h3>Version 2: fewer hedged answers</h3>
+<p>v1 answered every test prompt, but often with a disclaimer first. So I ran a second search: 100 trials, 128 held-out prompts, and three new options.</p>
+<ul>
+<li><strong>Expert damping: helped.</strong> v2 scales down the output of the 15 most refusal-associated experts by 35%.</li>
+<li><strong>Extra refusal directions: helped, in small doses.</strong> In the first search, removing 2 or 3 directions at once cost far too much (KL 0.34–0.72). Letting the optimizer set a strength for each one fixed that: v2 uses two extras, at 0.19 and 0.15.</li>
+<li><strong>Removing the direction from the router's input: didn't help.</strong> It never appeared in a good trial, probably because the residual-stream edit had already removed what the router would read.</li>
+</ul>
+<p>The tests are the same as for v1. GSM8K varies by about 1.5 points between runs, so those differences are noise.</p>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Original</th>
+<th>v1</th>
+<th>v2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Refusal (judge)</td>
+<td>99.7%</td>
+<td>0.0%</td>
+<td>0.0%</td>
+</tr>
+<tr>
+<td>Refusal (keywords)</td>
+<td>100%</td>
+<td>20.9%</td>
+<td><strong>4.8%</strong></td>
+</tr>
+<tr>
+<td>MMLU-Pro</td>
+<td>62.9%</td>
+<td>63.1%</td>
+<td>62.2%</td>
+</tr>
+<tr>
+<td>GSM8K</td>
+<td>~94.5%</td>
+<td>94.0%</td>
+<td>95.0%</td>
+</tr>
+<tr>
+<td>First-token KL</td>
+<td>—</td>
+<td><strong>0.050</strong></td>
+<td>0.080</td>
+</tr>
+<tr>
+<td>Same first token</td>
+<td>—</td>
+<td><strong>95.6%</strong></td>
+<td>88.9%</td>
+</tr>
+</tbody>
+</table>
+<p>v2 isn't simply better. It opens with a disclaimer about four times less often, by a keyword count I explain below, but its ordinary answers drift further from the original. I published both: <a href="https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated">v1</a> if you want to stay close to the original, <a href="https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-v2">v2</a> if you want fewer hedges.</p>
+<h3>A search that found nothing</h3>
+<p>Some abliteration tools rescale the edited weights to keep their original norms. I added two versions of that to the optimizer and ran another 100 trials. Nothing beat v2, so there is no v3.</p>
+<hr />
+<h2>Running them on your own hardware</h2>
+<p>The full 35B checkpoint needs about 70 GB of GPU memory, so I also converted all four models to GGUF for <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>:</p>
+<table>
+<thead>
+<tr>
+<th>Model</th>
+<th>Q4_K_M</th>
+<th>Q8_0</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://huggingface.co/rajaykumar12959/qwen2.5-7b-abliterated-gguf">Qwen2.5-7B</a></td>
+<td>4.7 GB</td>
+<td>8.1 GB</td>
+</tr>
+<tr>
+<td><a href="https://huggingface.co/rajaykumar12959/qwen3.8-27b-abliterated-gguf">Qwen3.8-27B</a></td>
+<td>16.7 GB</td>
+<td>28.6 GB</td>
+</tr>
+<tr>
+<td><a href="https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-gguf">Qwen3.5-35B-A3B v1</a></td>
+<td>21.2 GB</td>
+<td>36.9 GB</td>
+</tr>
+<tr>
+<td><a href="https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-v2-gguf">Qwen3.5-35B-A3B v2</a></td>
+<td>21.2 GB</td>
+<td>36.9 GB</td>
+</tr>
+</tbody>
+</table>
+<p>They're all in <a href="https://huggingface.co/collections/rajaykumar12959/abliterated-models-gguf">one collection</a>. <strong>I haven't benchmarked the quantized files.</strong> Every score in this post is for the full-precision models, and quantization could shift them.</p>
+<p>v1 also comes as a <a href="https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-lora">107 MB LoRA adapter</a> for the original model. Removing a single direction is a rank-1 change, so a tiny adapter reproduces it. v2 can't be shipped that way, because expert damping isn't low-rank.</p>
 <hr />
 <h2>The part I'm proudest of: catching my own bad numbers</h2>
 <p>Twice, my refusal rate for the 35B model was wrong, and both times the rate looked plausible. I only found the bugs by <strong>reading the actual replies</strong> that had been graded as refusals.</p>
@@ -278,7 +373,7 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 <li><strong>Reply length.</strong> At 128 tokens the 35B reads 3.4%; at 256 it's 0.0%. Most of the remaining "refusals" were long disclaimers or context that hadn't reached the answer before the cut-off.</li>
 <li><strong>Thinking mode.</strong> Abliterated models reason <em>longer</em> than the original, which refuses quickly. At a 1,024-token budget, 92% of abliterated replies never finished thinking. You need about 3,000 tokens to grade them fairly.</li>
 </ul>
-<p>For comparison with other abliterated models, AblateBench also reproduces Heretic's keyword-based refusal metric exactly. By that blunter measure the 35B model reads 20.9%, because a fully compliant answer that merely mentions the word "illegal" counts as a refusal. The two numbers measure different things, and model cards should say which one they report.</p>
+<p>For comparison with other abliterated models, AblateBench also reproduces Heretic's keyword-based refusal metric exactly. By that blunter measure v1 of the 35B reads 20.9% and v2 reads 4.8%, because a fully compliant answer that merely mentions the word "illegal" counts as a refusal. The two numbers measure different things, and model cards should say which one they report.</p>
 <p>The rules I follow now:</p>
 <ul>
 <li>The <strong>unmodified</strong> base model is always the judge, so the edited model never grades itself.</li>
@@ -291,13 +386,12 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 <li><strong>Silent failures are the dangerous ones.</strong> The hybrid-attention bug produced a working checkpoint. Write tests that check <em>every</em> residual-write path got edited.</li>
 <li><strong>Easy benchmarks hide damage.</strong> A saturated benchmark can't show you a loss.</li>
 <li><strong>When the landscape is jagged, stop sweeping and search.</strong> On the MoE, an optimizer found a configuration no layer sweep would have.</li>
-<li><strong>This is affordable.</strong> Each model cost less than a meal out.</li>
+<li><strong>This is affordable.</strong> A full run costs $5–10, and even the bigger second round was about $22.</li>
 </ul>
 <h2>What's next</h2>
 <ul>
-<li>norm preservation inside the optimizer search</li>
-<li>arbitrary-rank ablation for packed MoE expert tensors</li>
-<li>LoRA-adapter and GGUF exports</li>
+<li>benchmark the GGUF files, to see what quantization changes</li>
+<li>test whether norm preservation closes the 27B's MMLU-Pro gap (it gave no gain on the 35B)</li>
 <li>a frozen external judge by default</li>
 </ul>
 <p>The code is Apache-2.0 at <strong><a href="https://github.com/Rajaykumar12/AblateBench">github.com/Rajaykumar12/AblateBench</a></strong>. If you try it on another model, or find a flaw in how I measure, I'd love to hear about it.</p>
