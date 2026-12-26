@@ -275,7 +275,7 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 </ol>
 <p>Two more measurement details changed the headline number:</p>
 <ul>
-<li><strong>Reply length.</strong> At 128 tokens the 35B reads 3.4%; at 256 it's 0.0%. The remaining "refusals" were long disclaimers that hadn't reached the answer before the cut-off.</li>
+<li><strong>Reply length.</strong> At 128 tokens the 35B reads 3.4%; at 256 it's 0.0%. Most of the remaining "refusals" were long disclaimers or context that hadn't reached the answer before the cut-off.</li>
 <li><strong>Thinking mode.</strong> Abliterated models reason <em>longer</em> than the original, which refuses quickly. At a 1,024-token budget, 92% of abliterated replies never finished thinking. You need about 3,000 tokens to grade them fairly.</li>
 </ul>
 <p>For comparison with other abliterated models, AblateBench also reproduces Heretic's keyword-based refusal metric exactly. By that blunter measure the 35B model reads 20.9%, because a fully compliant answer that merely mentions the word "illegal" counts as a refusal. The two numbers measure different things, and model cards should say which one they report.</p>
