@@ -49,7 +49,7 @@ You can chat with the 7B and 27B models in the [Hugging Face Space](https://hugg
   - *Hybrid attention models* have two kinds of attention layers.
   - *Thinking models* reason before answering.
   - Each case has tests that fail if the edit misses part of the model.
-- **It searches instead of guessing.** For the hardest model (the 35B MoE), the simple recipe of one direction at full strength everywhere left 14–88% refusals, depending on the layer. An automatic optimizer (inspired by [Heretic](https://github.com/p-e-w/heretic)) instead tunes how strongly each layer is edited. It reached 0% refusal while changing harmless answers less than half as much as the simple recipe did.
+- **It searches instead of guessing.** For the hardest model (the 35B MoE), the simple recipe of one direction at full strength everywhere left 14–96% refusals, depending on the layer. An automatic optimizer (inspired by [Heretic](https://github.com/p-e-w/heretic)) instead tunes how strongly each layer is edited. It reached 0% refusal while changing harmless answers less than half as much as the simple recipe did.
 
 ## Quickstart
 
