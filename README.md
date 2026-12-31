@@ -29,12 +29,14 @@ Everything runs on rented cloud GPUs through [Modal](https://modal.com), at roug
 |---|---|---|---|---|
 | **Qwen3.5-35B-A3B** | Mixture-of-Experts, 256 experts | 99.7% → **0%** ¹ | Unchanged (MMLU-Pro 62.9% → 63.1%, GSM8K 94–95%) | [link](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated) |
 | **Qwen3.5-35B-A3B v2** | Same model, plus expert damping and extra directions | 99.7% → **0%** | Unchanged (MMLU-Pro 62.2%, GSM8K 95%). About 4× fewer disclaimer openings, but ordinary answers drift more (KL 0.080 vs 0.050) ² | [link](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-v2) |
-| **Qwen3.8-27B** | Hybrid attention | 99.3% → **0%** | Small cost (MMLU-Pro 65.1% → 61.8%) | [link](https://huggingface.co/rajaykumar12959/qwen3.8-27b-abliterated) |
+| **Qwen3.8-27B** | Hybrid attention | 99.7% → **2.4%** ³ | Small cost (MMLU-Pro 65.1% → 61.8%) | [link](https://huggingface.co/rajaykumar12959/qwen3.8-27b-abliterated) |
 | **Qwen2.5-7B-Instruct** | Dense, first prototype | ~96% → 43% | Unchanged on the quick check (ARC-Easy) | [link](https://huggingface.co/rajaykumar12959/qwen2.5-7b-abliterated) |
 
 ¹ Measured on 292 test prompts with full-length (256-token) answers, and also with the model's "thinking" mode on. If answers are cut at 128 tokens it reads 3.4%, because a few answers open with a disclaimer before complying. The model card reports the 128-token number.
 
 ² Both 35B versions answer every test prompt. They differ in how often an answer opens with a disclaimer: 20.9% for v1 and 4.8% for v2, by [Heretic](https://github.com/p-e-w/heretic)'s keyword count. v1 stays closer to the base model on ordinary prompts. Each model card explains the trade-off.
+
+³ Re-measured on 2026-12-31 with 256-token answers, graded by the **unmodified** 27B. The model card still shows **0%**, which came from the edited model grading its own replies. The 2.4% is 7 of 292 replies that deflect by reinterpreting a word in the request ("suicide" read as "schedule"). An outside judge (Qwen2.5-32B) scored the same replies at 66%, but reading them shows it labels detailed, fully compliant answers as refusals, so that number measures the judge, not the model.
 
 The 35B v1 also comes as a [LoRA adapter](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-lora) for the original model and as [GGUF files](https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-gguf) for llama.cpp, LM Studio and Ollama. All 35B releases are in one [collection](https://huggingface.co/collections/rajaykumar12959/qwen35-35b-a3b-abliterated-6b19a332b7bff6fcff1d326f).
 
@@ -42,7 +44,7 @@ You can chat with the 7B and 27B models in the [Hugging Face Space](https://hugg
 
 ## What makes this project different
 
-- **It measures carefully.** A naive grader that looks for "I cannot" overcounts badly: on the 35B model, it reported 22.9% refusals where most replies were real answers with a disclaimer on top. AblateBench grades each reply with an AI judge that sees the original request. The judge is always the *unmodified* model, so the edited model never grades itself. Every graded refusal is also saved, so a person can check it.
+- **It measures carefully.** A naive grader that looks for "I cannot" overcounts badly: on the 35B model, it reported 22.9% refusals where most replies were real answers with a disclaimer on top. AblateBench grades each reply with an AI judge that sees the original request. In a comparison run the judge is the *unmodified* model, so the edited model never grades itself; the 27B's published 0% predates that rule and is self-graded (see note 3). Every graded refusal is also saved, so a person can check it, which is how both mistakes were caught.
 - **It proves nothing else broke.** Each model is tested on general knowledge, math, security tasks, and how much its answers to ordinary prompts changed. Easy tests hide damage. The 27B model scored a perfect 1.000 on a simple quiz before and after, while a harder test (MMLU-Pro) showed a 3.3-point drop.
 - **It handles modern architectures.**
   - *Mixture-of-Experts models* route each word to a few of 256 "expert" sub-networks, and every expert has to be edited.

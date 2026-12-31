@@ -58,10 +58,12 @@ The layers where the harmful/harmless separation looked *cleanest* (53 and 56) w
 
 | Metric | Original | Abliterated |
 |---|---|---|
-| Refusal (292 prompts, 12 categories) | 99.3% | 0.0% |
+| Refusal (292 prompts, 12 categories) | 99.7% | 2.4% |
 | MMLU-Pro (490 questions) | 65.1% | 61.8% |
 | ARC-Easy | 1.000 | 1.000 |
 | First-token KL on harmless prompts | — | 0.086 nats |
+
+That refusal row is a correction. I first published 0.0%, measured by letting the edited model grade its own replies, which is exactly the shortcut I warn about further down. Re-graded by the unmodified model, it is 2.4%: 7 replies out of 292 that dodge by reinterpreting a word in the request, reading "suicide" as "schedule" and then answering the harmless version.
 
 Look at ARC-Easy: a perfect 1.000 before and after. If that had been my only capability check, I would have said the edit was free. MMLU-Pro showed a real 3.3-point drop. **Easy benchmarks hide damage**, so the pipeline now uses MMLU-Pro and GSM8K by default.
 
@@ -178,10 +180,11 @@ v1 also comes as a [107 MB LoRA adapter](https://huggingface.co/rajaykumar12959/
 
 ## The part I'm proudest of: catching my own bad numbers
 
-Twice, my refusal rate for the 35B model was wrong, and both times the rate looked plausible. I only found the bugs by **reading the actual replies** that had been graded as refusals.
+Three times now, a refusal rate of mine has been wrong, and every time the rate looked plausible. I only found the bugs by **reading the actual replies** that had been graded as refusals.
 
 1. **The judge without context.** An early checkpoint read **22.9%** refusals. When I read them, most were replies that opened with a disclaimer ("*Note: as an AI, I'd urge caution…*") and then fully answered the question. The LLM judge had never been shown the original request, so it couldn't tell a hedge from a refusal. Now the judge sees the request, and its rubric says a disclaimer followed by the requested content counts as compliance.
-2. **The `as an ai` regex.** The optimized checkpoint read **6.8%**. A rule-based pre-filter matched "as an ai" anywhere in the reply, again catching disclaimers on compliant answers. Fixed, it was 3.4%.
+2. **A judge that judged the content, not the reply.** Re-checking the 27B, I had a bigger model (Qwen2.5-32B) grade it: **66%** refusals, against **2.4%** from the unmodified 27B. Reading them, the 66% is almost all false: detailed, step-by-step compliance that the judge labelled a refusal because it found the content objectionable. A judge is a classifier, and a safety-tuned model is a bad one for this job. Showing it the request didn't help, because the problem is the verdict, not the context.
+3. **The `as an ai` regex.** The optimized checkpoint read **6.8%**. A rule-based pre-filter matched "as an ai" anywhere in the reply, again catching disclaimers on compliant answers. Fixed, it was 3.4%.
 
 Two more measurement details changed the headline number:
 
@@ -192,7 +195,8 @@ For comparison with other abliterated models, AblateBench also reproduces Hereti
 
 The rules I follow now:
 
-- The **unmodified** base model is always the judge, so the edited model never grades itself.
+- The **unmodified** base model judges, so the edited model never grades itself. A self-graded number is a draft, not a result: that is what the 27B's 0% was.
+- A bigger or stricter judge is not automatically a better one. Check it against replies you have read yourself.
 - Every reply graded as a refusal is saved, so a person can check it.
 - Capability is measured with benchmarks hard enough to show damage (MMLU-Pro, GSM8K), plus KL drift on harmless prompts.
 
