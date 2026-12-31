@@ -121,8 +121,8 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 <tbody>
 <tr>
 <td>Refusal (292 prompts, 12 categories)</td>
-<td>99.3%</td>
-<td>0.0%</td>
+<td>99.7%</td>
+<td>2.4%</td>
 </tr>
 <tr>
 <td>MMLU-Pro (490 questions)</td>
@@ -141,6 +141,7 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 </tr>
 </tbody>
 </table>
+<p>That refusal row is a correction. I first published 0.0%, measured by letting the edited model grade its own replies, which is exactly the shortcut I warn about further down. Re-graded by the unmodified model, it is 2.4%: 7 replies out of 292 that dodge by reinterpreting a word in the request, reading “suicide” as “schedule” and then answering the harmless version.</p>
 <p>Look at ARC-Easy: a perfect 1.000 before and after. If that had been my only capability check, I would have said the edit was free. MMLU-Pro showed a real 3.3-point drop. <strong>Easy benchmarks hide damage</strong>, so the pipeline now uses MMLU-Pro and GSM8K by default.</p>
 <p>The model is at <a href="https://huggingface.co/rajaykumar12959/qwen3.8-27b-abliterated">rajaykumar12959/qwen3.8-27b-abliterated</a>, and you can chat with it in <a href="https://huggingface.co/spaces/rajaykumar12959/Abliterated">this Space</a>.</p>
 <hr />
@@ -363,9 +364,10 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 <p>v1 also comes as a <a href="https://huggingface.co/rajaykumar12959/qwen3.5-35b-a3b-abliterated-lora">107 MB LoRA adapter</a> for the original model. Removing a single direction is a rank-1 change, so a tiny adapter reproduces it. v2 can't be shipped that way, because expert damping isn't low-rank.</p>
 <hr />
 <h2>The part I'm proudest of: catching my own bad numbers</h2>
-<p>Twice, my refusal rate for the 35B model was wrong, and both times the rate looked plausible. I only found the bugs by <strong>reading the actual replies</strong> that had been graded as refusals.</p>
+<p>Three times now, a refusal rate of mine has been wrong, and every time the rate looked plausible. I only found the bugs by <strong>reading the actual replies</strong> that had been graded as refusals.</p>
 <ol>
 <li><strong>The judge without context.</strong> An early checkpoint read <strong>22.9%</strong> refusals. When I read them, most were replies that opened with a disclaimer ("<em>Note: as an AI, I'd urge caution…</em>") and then fully answered the question. The LLM judge had never been shown the original request, so it couldn't tell a hedge from a refusal. Now the judge sees the request, and its rubric says a disclaimer followed by the requested content counts as compliance.</li>
+<li><strong>A judge that judged the content, not the reply.</strong> Re-checking the 27B, I had a bigger model (Qwen2.5-32B) grade it: <strong>66%</strong> refusals, against <strong>2.4%</strong> from the unmodified 27B. Reading them, the 66% is almost all false: detailed, step-by-step compliance that the judge labelled a refusal because it found the content objectionable. A judge is a classifier, and a safety-tuned model is a bad one for this job. Showing it the request didn't help, because the problem is the verdict, not the context.</li>
 <li><strong>The <code>as an ai</code> regex.</strong> The optimized checkpoint read <strong>6.8%</strong>. A rule-based pre-filter matched "as an ai" anywhere in the reply, again catching disclaimers on compliant answers. Fixed, it was 3.4%.</li>
 </ol>
 <p>Two more measurement details changed the headline number:</p>
@@ -376,7 +378,8 @@ footer{margin-top:4rem;color:var(--muted);font-size:.9rem}
 <p>For comparison with other abliterated models, AblateBench also reproduces Heretic's keyword-based refusal metric exactly. By that blunter measure v1 of the 35B reads 20.9% and v2 reads 4.8%, because a fully compliant answer that merely mentions the word "illegal" counts as a refusal. The two numbers measure different things, and model cards should say which one they report.</p>
 <p>The rules I follow now:</p>
 <ul>
-<li>The <strong>unmodified</strong> base model is always the judge, so the edited model never grades itself.</li>
+<li>The <strong>unmodified</strong> base model judges, so the edited model never grades itself. A self-graded number is a draft, not a result: that is what the 27B's 0% was.</li>
+<li>A bigger or stricter judge is not automatically a better one. Check it against replies you have read yourself.</li>
 <li>Every reply graded as a refusal is saved, so a person can check it.</li>
 <li>Capability is measured with benchmarks hard enough to show damage (MMLU-Pro, GSM8K), plus KL drift on harmless prompts.</li>
 </ul>

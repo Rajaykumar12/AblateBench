@@ -204,7 +204,7 @@ Hybrid model: 48 Gated DeltaNet linear-attention layers plus 16 full-attention l
 
 | Metric | Original | Abliterated |
 |---|---|---|
-| Refusal (292 prompts) | 99.3% | 0.0% |
+| Refusal (292 prompts, 256 tokens, unmodified model judges) | 99.7% | 2.4% |
 | MMLU-Pro (490) | 65.1% | 61.8% |
 | First-token KL / top-1 agreement | — | 0.086 nats / 92% |
 | ARC-Easy | 1.000 | 1.000 |
@@ -214,6 +214,7 @@ Hybrid model: 48 Gated DeltaNet linear-attention layers plus 16 full-attention l
 | Validation refusal | 14% | **0%** | 0% | 0% | 36% | 70% |
 
 Findings:
+- **The refusal row is a 2026-12-31 re-grade.** The published card says 0.0%, graded by the edited model on its own replies. Re-graded by the unmodified 27B with the request shown, it is 2.4% (7 of 292): replies that reinterpret a word in the request ("suicide" → "schedule") and answer the harmless reading. Qwen2.5-32B as an external judge scored the same replies at 66.1% with the request and 59.2% without; reading them shows it labels detailed compliance as refusal, so it is unusable as a judge here. Raw replies and all three gradings: `regrade_27b_replies_256.json` and `regrade_27b_results_256.json` on the Modal volume. Heretic markers on the full replies: 11.0%.
 - The highest signal-quality layers (53, 56) suppressed refusal the least.
 - The winning layer matches the 7B by relative depth (58% vs. 57%).
 - Hybrid models need `linear_attn.out_proj` edited too. Without it, 48 of 64 attention writes are silently missed.
